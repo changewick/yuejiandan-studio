@@ -4,32 +4,43 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Synthesis mode (init_all rebuilds voice bank + EP01)"
+        description: "Synthesis mode (init_all rebuilds voice bank + EP01, deploy_only deploys gh-pages)"
         required: false
-        default: "init_all"
+        default: "deploy_only"
   issues:
     types: [opened]
+  push:
+    branches:
+      - gh-pages
 
 permissions:
   contents: write
   issues: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: yuejiandan-tts-studio
   cancel-in-progress: false
 
 jobs:
-  synthesize:
+  synthesize-and-deploy:
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
       (github.event_name == 'issues' &&
        github.event.issue.user.login == 'changewick' &&
        contains(github.event.issue.title, '[TTS]'))
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout builder branch
+      - name: Checkout builder branch (main)
+        if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         uses: actions/checkout@v4
         with:
+          ref: main
           path: builder
 
       - name: Checkout live PWA branch (gh-pages)
@@ -39,21 +50,25 @@ jobs:
           path: site
 
       - name: Install system audio & phoneme dependencies
+        if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg espeak-ng libsndfile1
 
       - name: Setup Python 3.12
+        if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install Kokoro-ONNX & Mandarin G2P packages
+        if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         run: |
           python -m pip install --upgrade pip
           pip install -U kokoro-onnx soundfile "misaki-fork[zh]" mutagen numpy
 
       - name: Cache Kokoro-82M-v1.1-zh open-source weights
+        if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         id: cache-kokoro
         uses: actions/cache@v4
         with:
@@ -61,7 +76,10 @@ jobs:
           key: kokoro-v1.1-zh-weights-v1
 
       - name: Download Kokoro-82M-v1.1-zh weights if cache missed
-        if: steps.cache-kokoro.outputs.cache-hit != 'true'
+        if: >-
+          github.event_name != 'push' &&
+          (github.event_name == 'issues' || inputs.mode != 'deploy_only') &&
+          steps.cache-kokoro.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/kokoro_models
           curl -fL --retry 3 -o /tmp/kokoro_models/kokoro-v1.1-zh.onnx \
@@ -72,6 +90,7 @@ jobs:
             https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh/raw/main/config.json
 
       - name: Run Open-Source Female Voice Blending & Podcast Mastering
+        if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         env:
           ISSUE_BODY: ${{ github.event.issue.body }}
           ISSUE_NUM: ${{ github.event.issue.number }}
@@ -95,7 +114,8 @@ jobs:
               --summary-out /tmp/tts_summary.md
           fi
 
-      - name: Publish synthesized audio & metadata to gh-pages
+      - name: Commit synthesized audio & metadata back to gh-pages
+        if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         run: |
           cd site
           git config user.name "changewick"
@@ -108,6 +128,18 @@ jobs:
             git commit -m "Synthesize open-source Kokoro female podcast audio"
             git push origin gh-pages
           fi
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload live PWA & audio artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy live to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
 
       - name: Reply & close TTS request issue
         if: github.event_name == 'issues'
