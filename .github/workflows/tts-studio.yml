@@ -27,10 +27,9 @@ jobs:
        contains(github.event.issue.title, '[TTS]'))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout builder branch (main)
+      - name: Checkout builder branch
         uses: actions/checkout@v4
         with:
-          ref: main
           path: builder
 
       - name: Checkout live PWA branch (gh-pages)
