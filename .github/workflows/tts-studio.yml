@@ -1,0 +1,120 @@
+name: Open-Source Female Podcast TTS Studio
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Synthesis mode (init_all rebuilds voice bank + EP01)"
+        required: false
+        default: "init_all"
+  issues:
+    types: [opened]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: yuejiandan-tts-studio
+  cancel-in-progress: false
+
+jobs:
+  synthesize:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' &&
+       github.event.issue.user.login == 'changewick' &&
+       contains(github.event.issue.title, '[TTS]'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout builder branch
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
+      - name: Checkout live PWA branch (gh-pages)
+        uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: site
+
+      - name: Install system audio & phoneme dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg espeak-ng libsndfile1
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Kokoro-ONNX & Mandarin G2P packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -U kokoro-onnx soundfile "misaki-fork[zh]" mutagen numpy
+
+      - name: Cache Kokoro-82M-v1.1-zh open-source weights
+        id: cache-kokoro
+        uses: actions/cache@v4
+        with:
+          path: /tmp/kokoro_models
+          key: kokoro-v1.1-zh-weights-v1
+
+      - name: Download Kokoro-82M-v1.1-zh weights if cache missed
+        if: steps.cache-kokoro.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/kokoro_models
+          curl -fL --retry 3 -o /tmp/kokoro_models/kokoro-v1.1-zh.onnx \
+            https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.1-zh.onnx
+          curl -fL --retry 3 -o /tmp/kokoro_models/voices-v1.1-zh.bin \
+            https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.1-zh.bin
+          curl -fL --retry 3 -o /tmp/kokoro_models/config.json \
+            https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh/raw/main/config.json
+
+      - name: Run Open-Source Female Voice Blending & Podcast Mastering
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "issues" ]; then
+            printf '%s\n' "$ISSUE_BODY" > /tmp/issue_payload.txt
+            python builder/scripts/tts_studio_builder.py \
+              --mode build_issue \
+              --model-dir /tmp/kokoro_models \
+              --site-dir site \
+              --issue-file /tmp/issue_payload.txt \
+              --issue-number "$ISSUE_NUM" \
+              --summary-out /tmp/tts_summary.md
+          else
+            python builder/scripts/tts_studio_builder.py \
+              --mode init_all \
+              --model-dir /tmp/kokoro_models \
+              --data-json builder/data/ep01_girls_night.json \
+              --site-dir site \
+              --summary-out /tmp/tts_summary.md
+          fi
+
+      - name: Publish synthesized audio & metadata to gh-pages
+        run: |
+          cd site
+          git config user.name "changewick"
+          git config user.email "153253609+changewick@users.noreply.github.com"
+          git pull --rebase origin gh-pages || true
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No audio changes to commit"
+          else
+            git commit -m "Synthesize open-source Kokoro female podcast audio"
+            git push origin gh-pages
+          fi
+
+      - name: Reply & close TTS request issue
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+        run: |
+          gh issue comment "$ISSUE_NUM" -R "${{ github.repository }}" --body-file /tmp/tts_summary.md
+          gh issue close "$ISSUE_NUM" -R "${{ github.repository }}"
