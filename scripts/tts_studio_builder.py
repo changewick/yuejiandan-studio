@@ -27,9 +27,19 @@ SAMPLE_RATE = 24000
 
 
 def split_zh_sentences(text: str) -> list[str]:
-    """将中文长段落按句末标点切分为自然呼吸短句，避免超出单窗音素上限并提升呼吸停顿自然度。"""
+    """将中文长段落按句末标点切分为自然呼吸短句，并把故事常见英文缩写转为自然中文读法。"""
+    cleaned = text
+    for pat, rep in [
+        (r"(?i)\bQA/QC\b", "品控"),
+        (r"(?i)\bJM\b", "吉姆"),
+        (r"(?i)\bAI\b", "人工智能"),
+        (r"(?i)\bTTS\b", "语音合成"),
+        (r"(?i)\bPDA\b", "扫码枪"),
+        (r"(?i)\bAPP\b", "应用"),
+    ]:
+        cleaned = re.sub(pat, rep, cleaned)
     cleaned = (
-        text.replace("“", "")
+        cleaned.replace("“", "")
         .replace("”", "")
         .replace("‘", "")
         .replace("’", "")
