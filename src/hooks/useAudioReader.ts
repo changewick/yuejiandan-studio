@@ -7,6 +7,7 @@ import {
   putCachedAudio,
 } from '../utils/audioCache';
 import {parseScreenplayParagraph} from '../utils/scriptParser';
+import {synthesizeGeminiDirect, synthesizeGptSovits} from '../utils/ttsClient';
 
 export type PlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused';
 
@@ -148,31 +149,46 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     }
   }, []);
 
-  // Core deduplicated audio synthesis fetcher (L1 Memory -> L2 IndexedDB -> Network)
-  // NEVER falls back to window.speechSynthesis
+  // Core deduplicated audio synthesis fetcher (L1 Memory -> L2 IndexedDB -> Direct Browser Fetch)
+  // NEVER falls back to window.speechSynthesis and NEVER relies on /api/tts
   const fetchParagraphAudioBlob = useCallback(
     async (
       rawText: string,
       opts: {
+        ttsMode: ReaderSettings['ttsMode'];
         voiceId: string;
         pitchOffset: number;
         scriptMode: boolean;
+        geminiDirect: ReaderSettings['geminiDirect'];
         customLocalTts: ReaderSettings['customLocalTts'];
       },
     ): Promise<Blob> => {
-      const customUrl = opts.customLocalTts.endpointUrl.trim();
-      const usingLocalCustom = customUrl.length > 0;
+      const usingGptSovits = opts.ttsMode === 'gptsovits';
 
-      const engineTag = usingLocalCustom ? 'local-custom-tts' : 'gemini-3.8-flash-tts';
-      const voiceKey = usingLocalCustom
-        ? `${customUrl}|${opts.customLocalTts.model}|${opts.customLocalTts.voice}`
-        : `${opts.voiceId}|script:${opts.scriptMode ? '1' : '0'}`;
+      const engineTag = usingGptSovits
+        ? 'gptsovits-direct'
+        : `gemini-direct:${opts.geminiDirect.model}`;
+
+      const voiceKey = usingGptSovits
+        ? [
+            opts.customLocalTts.endpointUrl.trim(),
+            opts.customLocalTts.refAudioPath.trim(),
+            opts.customLocalTts.promptText.trim(),
+            opts.customLocalTts.promptLang,
+            opts.customLocalTts.textLang,
+            `script:${opts.scriptMode ? '1' : '0'}`,
+          ].join('|')
+        : [
+            opts.voiceId,
+            opts.geminiDirect.prebuiltVoice,
+            `script:${opts.scriptMode ? '1' : '0'}`,
+          ].join('|');
 
       const cacheKey = buildAudioCacheKey({
         engine: engineTag,
         voiceId: voiceKey,
         rate: 1.0, // Speed is applied cleanly in real time on HTMLAudioElement
-        pitch: opts.pitchOffset,
+        pitch: usingGptSovits ? 0 : opts.pitchOffset,
         text: rawText,
       });
 
@@ -192,69 +208,19 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           return dbHit;
         }
 
-        let blob: Blob;
-
-        if (usingLocalCustom) {
-          // Optional user-configured local GPU TTS endpoint (OpenAI-compatible /v1/audio/speech)
-          let textForLocal = rawText;
-          if (opts.scriptMode) {
-            const parsed = parseScreenplayParagraph(rawText);
-            if (parsed.hasCues) {
-              textForLocal = parsed.spokenText.replace(/<(breath|laugh|gasp)>/gi, '').trim();
-            }
-          }
-
-          const res = await fetch(customUrl, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              model: opts.customLocalTts.model.trim() || 'kokoro',
-              input: textForLocal,
-              voice: opts.customLocalTts.voice.trim() || 'zf_xiaoxiao',
-              response_format: 'wav',
-            }),
-          });
-
-          if (!res.ok) {
-            const errBody = await res.text().catch(() => '');
-            throw new Error(
-              `自定义本地 TTS 返回错误 (${res.status})：${errBody.slice(0, 80) || '请检查本地服务是否已启动及 CORS 设置'}`,
-            );
-          }
-
-          blob = await res.blob();
-          if (!blob.size) {
-            throw new Error('自定义本地 TTS 返回了空音频');
-          }
-        } else {
-          // Primary engine: Gemini 3.8 Flash TTS via server-side /api/tts proxy
-          const res = await fetch('/api/tts', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
+        const blob = usingGptSovits
+          ? await synthesizeGptSovits({
+              text: rawText,
+              scriptMode: opts.scriptMode,
+              config: opts.customLocalTts,
+            })
+          : await synthesizeGeminiDirect({
               text: rawText,
               voiceId: opts.voiceId,
               pitchOffset: opts.pitchOffset,
               scriptMode: opts.scriptMode,
-            }),
-          });
-
-          if (!res.ok) {
-            let msg = 'Gemini 3.8 Flash TTS 语音合成失败';
-            try {
-              const data = (await res.json()) as {error?: string};
-              if (data?.error) msg = data.error;
-            } catch {
-              // ignore
-            }
-            throw new Error(msg);
-          }
-
-          blob = await res.blob();
-          if (!blob.size) {
-            throw new Error('未收到有效音频数据，请重试');
-          }
-        }
+              geminiDirect: opts.geminiDirect,
+            });
 
         putMemoryCache(cacheKey, blob);
         await putCachedAudio(cacheKey, blob);
@@ -275,6 +241,18 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
   const prefetchAhead = useCallback(
     (currentBook: BookDocument, currentIndex: number) => {
       const currentSettings = settingsRef.current;
+
+      // Avoid noisy background prefetch requests when credentials/endpoints are not yet configured
+      if (currentSettings.ttsMode === 'gemini' && !currentSettings.geminiDirect.apiKey.trim()) {
+        return;
+      }
+      if (
+        currentSettings.ttsMode === 'gptsovits' &&
+        !currentSettings.customLocalTts.endpointUrl.trim()
+      ) {
+        return;
+      }
+
       const targets = [currentIndex + 1, currentIndex + 2].filter(
         (idx) => idx >= 0 && idx < currentBook.paragraphs.length,
       );
@@ -290,9 +268,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
             if (parsed.pauseOnlyMs > 0) return Promise.resolve();
           }
           return fetchParagraphAudioBlob(text, {
+            ttsMode: currentSettings.ttsMode,
             voiceId: currentSettings.voiceId,
             pitchOffset: currentSettings.pitchOffset,
             scriptMode: currentSettings.scriptMode,
+            geminiDirect: currentSettings.geminiDirect,
             customLocalTts: currentSettings.customLocalTts,
           });
         }),
@@ -345,16 +325,16 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       onParagraphChange(index);
 
       const voice = getVoiceById(currentSettings.voiceId);
-      const isCustomLocal = currentSettings.customLocalTts.endpointUrl.trim().length > 0;
+      const isGptSovits = currentSettings.ttsMode === 'gptsovits';
 
       // Sync iPhone Lock Screen & Control Center metadata
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         try {
           navigator.mediaSession.metadata = new MediaMetadata({
             title: targetBook.title,
-            artist: isCustomLocal
-              ? `本地 TTS · ${currentSettings.customLocalTts.voice || '自定义'}`
-              : `${voice.name} · Gemini 3.8 Flash TTS`,
+            artist: isGptSovits
+              ? '本地 GPT-SoVITS 朗读'
+              : `${voice.name} · Gemini (${currentSettings.geminiDirect.prebuiltVoice})`,
             album: '清韵听书',
             artwork: [
               {src: `${import.meta.env.BASE_URL}pwa-192x192.png`, sizes: '192x192', type: 'image/png'},
@@ -391,9 +371,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
 
       try {
         const blob = await fetchParagraphAudioBlob(rawText, {
+          ttsMode: currentSettings.ttsMode,
           voiceId: voice.id,
           pitchOffset: currentSettings.pitchOffset,
           scriptMode: effectiveScriptMode,
+          geminiDirect: currentSettings.geminiDirect,
           customLocalTts: currentSettings.customLocalTts,
         });
 
@@ -441,7 +423,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         const msg =
           err instanceof Error
             ? err.message
-            : 'Gemini 3.8 Flash TTS 语音合成失败，请检查网络后重试。';
+            : '语音合成失败，请检查网络或「语音设置」后重试。';
         setError(msg);
         setStatus('idle');
       }
@@ -556,9 +538,10 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     return () => window.clearInterval(interval);
   }, [sleepMinutesRemaining, stopAllPlayback]);
 
-  // Audition any Gemini Voice Design persona inside the Voice Picker drawer
+  // Audition Gemini persona or GPT-SoVITS local endpoint inside the Voice Picker drawer
   const previewVoice = useCallback(
     async (voiceId: string) => {
+      const isGptSovitsTest = voiceId === 'gptsovits-preview';
       const voice = getVoiceById(voiceId);
       stopAllPlayback();
       unlockAudioForIOS();
@@ -569,10 +552,16 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       const currentSettings = settingsRef.current;
 
       try {
-        const blob = await fetchParagraphAudioBlob(voice.sampleText, {
+        const sampleText = isGptSovitsTest
+          ? '你好，这是清韵听书本地 GPT-SoVITS 语音连接测试，听到这句话说明配置已经成功。'
+          : voice.sampleText;
+
+        const blob = await fetchParagraphAudioBlob(sampleText, {
+          ttsMode: isGptSovitsTest ? 'gptsovits' : 'gemini',
           voiceId: voice.id,
           pitchOffset: currentSettings.pitchOffset,
-          scriptMode: true,
+          scriptMode: !isGptSovitsTest,
+          geminiDirect: currentSettings.geminiDirect,
           customLocalTts: currentSettings.customLocalTts,
         });
         if (playbackSessionRef.current !== sessionId) return;
@@ -612,9 +601,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       if (!textToExport) return;
 
       const blob = await fetchParagraphAudioBlob(textToExport, {
+        ttsMode: currentSettings.ttsMode,
         voiceId: voice.id,
         pitchOffset: currentSettings.pitchOffset,
         scriptMode: currentSettings.scriptMode,
+        geminiDirect: currentSettings.geminiDirect,
         customLocalTts: currentSettings.customLocalTts,
       });
 
@@ -622,7 +613,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       const downloadUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = downloadUrl;
-      a.download = `${currentBook.title.slice(0, 16)}-第${activeParagraphRef.current + 1}段-${voice.name}.${ext}`;
+      const label =
+        currentSettings.ttsMode === 'gptsovits'
+          ? 'GPT-SoVITS'
+          : `${voice.name}-${currentSettings.geminiDirect.prebuiltVoice}`;
+      a.download = `${currentBook.title.slice(0, 16)}-第${activeParagraphRef.current + 1}段-${label}.${ext}`;
       document.body.appendChild(a);
       a.click();
       a.remove();

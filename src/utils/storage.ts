@@ -1,10 +1,11 @@
 import {SAMPLE_BOOKS} from '../data/sampleBooks';
-import {VOICE_PROFILES} from '../data/voices';
+import {GEMINI_PREBUILT_VOICES, GEMINI_TTS_MODELS, VOICE_PROFILES} from '../data/voices';
 import type {BookDocument, ReaderSettings} from '../types/reader';
 
 const BOOKS_KEY = 'qingyun_books_v1';
 const ACTIVE_BOOK_KEY = 'qingyun_active_book_v1';
-const SETTINGS_KEY = 'qingyun_settings_v2';
+const SETTINGS_KEY = 'qingyun_settings_v3';
+const LEGACY_SETTINGS_KEY = 'qingyun_settings_v2';
 
 export const DEFAULT_SETTINGS: ReaderSettings = {
   theme: 'paper',
@@ -12,14 +13,22 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   fontSize: 19,
   lineHeight: 1.9,
   autoScroll: true,
+  ttsMode: 'gemini',
   voiceId: 'gemini-intellectual-yujie',
   playbackRate: 1.0,
   pitchOffset: 0,
   scriptMode: true,
+  geminiDirect: {
+    apiKey: '',
+    model: 'gemini-2.5-flash-preview-tts',
+    prebuiltVoice: 'Aoede',
+  },
   customLocalTts: {
     endpointUrl: '',
-    model: 'kokoro',
-    voice: 'zf_xiaoxiao',
+    refAudioPath: '',
+    promptText: '',
+    promptLang: 'zh',
+    textLang: 'zh',
   },
 };
 
@@ -73,17 +82,40 @@ export function saveActiveBookId(id: string): void {
 
 export function loadSettings(): ReaderSettings {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
+    const raw = localStorage.getItem(SETTINGS_KEY) ?? localStorage.getItem(LEGACY_SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<ReaderSettings>;
+
     const validVoice = VOICE_PROFILES.some((v) => v.id === parsed.voiceId)
       ? parsed.voiceId!
       : DEFAULT_SETTINGS.voiceId;
 
+    const validMode =
+      parsed.ttsMode === 'gemini' || parsed.ttsMode === 'gptsovits'
+        ? parsed.ttsMode
+        : DEFAULT_SETTINGS.ttsMode;
+
+    const validGeminiModel = GEMINI_TTS_MODELS.some((m) => m.id === parsed.geminiDirect?.model)
+      ? parsed.geminiDirect!.model
+      : DEFAULT_SETTINGS.geminiDirect.model;
+
+    const validPrebuiltVoice = GEMINI_PREBUILT_VOICES.some(
+      (v) => v.id === parsed.geminiDirect?.prebuiltVoice,
+    )
+      ? parsed.geminiDirect!.prebuiltVoice
+      : DEFAULT_SETTINGS.geminiDirect.prebuiltVoice;
+
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      ttsMode: validMode,
       voiceId: validVoice,
+      geminiDirect: {
+        ...DEFAULT_SETTINGS.geminiDirect,
+        ...(parsed.geminiDirect ?? {}),
+        model: validGeminiModel,
+        prebuiltVoice: validPrebuiltVoice,
+      },
       customLocalTts: {
         ...DEFAULT_SETTINGS.customLocalTts,
         ...(parsed.customLocalTts ?? {}),
