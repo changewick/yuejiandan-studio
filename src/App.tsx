@@ -59,7 +59,7 @@ export default function App() {
   );
 
   const activeVoice = useMemo(() => getVoiceById(settings.voiceId), [settings.voiceId]);
-  const usingCustomLocal = settings.customLocalTts.endpointUrl.trim().length > 0;
+  const usingGptSovits = settings.ttsMode === 'gptsovits';
 
   // Persist books, activeBookId, and settings
   useEffect(() => {
@@ -240,7 +240,7 @@ export default function App() {
   );
 
   const dialectMismatch =
-    !usingCustomLocal && activeBook.dialect !== activeVoice.dialect;
+    !usingGptSovits && activeBook.dialect !== activeVoice.dialect;
 
   const recommendedVoiceForBook =
     activeBook.dialect === 'cantonese'
@@ -496,13 +496,11 @@ export default function App() {
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>重试合成</span>
                   </button>
-                  {usingCustomLocal && (
+                  {usingGptSovits ? (
                     <button
                       type="button"
                       onClick={() => {
-                        updateSettings({
-                          customLocalTts: {...settings.customLocalTts, endpointUrl: ''},
-                        });
+                        updateSettings({ttsMode: 'gemini'});
                         audio.clearError();
                       }}
                       className="min-h-[38px] rounded-lg px-3 font-medium whitespace-nowrap"
@@ -512,7 +510,20 @@ export default function App() {
                         color: 'var(--text-secondary)',
                       }}
                     >
-                      切回 Gemini 云端
+                      切回 Gemini 直连
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setVoiceSheetOpen(true)}
+                      className="min-h-[38px] rounded-lg px-3 font-medium whitespace-nowrap"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      打开语音设置
                     </button>
                   )}
                 </div>
@@ -575,7 +586,9 @@ export default function App() {
                             )}
                             <span>
                               {audio.status === 'loading'
-                                ? 'Gemini 合成中…'
+                                ? usingGptSovits
+                                  ? 'GPT-SoVITS 合成中…'
+                                  : 'Gemini 合成中…'
                                 : audio.status === 'playing'
                                   ? '正在朗读'
                                   : '从本段朗读'}
@@ -759,17 +772,21 @@ export default function App() {
 
             <div className="min-w-0">
               <div className="truncate text-xs font-semibold leading-tight">
-                {usingCustomLocal
-                  ? settings.customLocalTts.voice || '本地自定义音色'
-                  : activeVoice.name}
+                {usingGptSovits
+                  ? '本地 GPT-SoVITS'
+                  : `${activeVoice.name} · ${settings.geminiDirect.prebuiltVoice}`}
               </div>
               <div
                 className="truncate text-[10px] leading-tight"
                 style={{color: 'var(--text-muted)'}}
               >
-                {usingCustomLocal
-                  ? '本地显卡 TTS'
-                  : `Gemini 3.8 · ${activeVoice.dialect === 'cantonese' ? '粤语' : '普通话'}`}
+                {usingGptSovits
+                  ? settings.customLocalTts.endpointUrl.trim()
+                    ? '自定义 /tts 直连'
+                    : '未配置接口地址'
+                  : settings.geminiDirect.apiKey.trim()
+                    ? `Gemini 直连 · ${activeVoice.dialect === 'cantonese' ? '粤语' : '普通话'}`
+                    : '点击填入 Gemini Key'}
               </div>
             </div>
           </button>
