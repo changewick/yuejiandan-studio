@@ -14,7 +14,6 @@ import {
   RotateCcw,
   SkipBack,
   SkipForward,
-  Sparkles,
   Type as TypeIcon,
 } from 'lucide-react';
 import {BottomSheet} from './components/BottomSheet';
@@ -23,7 +22,7 @@ import {ImportSheet} from './components/ImportSheet';
 import {OfflineIndicator, PWAInstallControl} from './components/IOSInstallModal';
 import {TypographySheet} from './components/TypographySheet';
 import {VoiceSheet} from './components/VoiceSheet';
-import {EYE_CARE_THEMES, getVoiceById, READER_FONTS} from './data/voices';
+import {EYE_CARE_THEMES, READER_FONTS} from './data/voices';
 import {useAudioReader} from './hooks/useAudioReader';
 import type {BookDocument, ReaderSettings} from './types/reader';
 import {parseScreenplayParagraph} from './utils/scriptParser';
@@ -58,8 +57,9 @@ export default function App() {
     [books, activeBookId],
   );
 
-  const activeVoice = useMemo(() => getVoiceById(settings.voiceId), [settings.voiceId]);
   const usingGptSovits = settings.ttsMode === 'gptsovits';
+  const activeGeminiVoiceName =
+    settings.geminiDirect.voiceDisplayName || settings.geminiDirect.prebuiltVoice;
 
   // Persist books, activeBookId, and settings
   useEffect(() => {
@@ -150,20 +150,10 @@ export default function App() {
           ? options.enableScriptMode
           : settings.scriptMode;
 
-      setSettings((prev) => {
-        const currentVoice = getVoiceById(prev.voiceId);
-        let nextVoiceId = prev.voiceId;
-        if (newBook.dialect === 'cantonese' && currentVoice.dialect !== 'cantonese') {
-          nextVoiceId = 'gemini-cantonese-yujie';
-        } else if (newBook.dialect === 'mandarin' && currentVoice.dialect !== 'mandarin') {
-          nextVoiceId = 'gemini-intellectual-yujie';
-        }
-        return {
-          ...prev,
-          voiceId: nextVoiceId,
-          scriptMode: nextScriptMode,
-        };
-      });
+      setSettings((prev) => ({
+        ...prev,
+        scriptMode: nextScriptMode,
+      }));
 
       window.scrollTo({top: 0, behavior: 'smooth'});
 
@@ -238,14 +228,6 @@ export default function App() {
     },
     [audio],
   );
-
-  const dialectMismatch =
-    !usingGptSovits && activeBook.dialect !== activeVoice.dialect;
-
-  const recommendedVoiceForBook =
-    activeBook.dialect === 'cantonese'
-      ? {id: 'gemini-cantonese-yujie', label: '温润粤韵御姐'}
-      : {id: 'gemini-intellectual-yujie', label: '知性温柔御姐'};
 
   const totalParagraphs = Math.max(1, activeBook.paragraphs.length);
   const progressPct = Math.round(((audio.activeParagraph + 1) / totalParagraphs) * 100);
@@ -434,33 +416,6 @@ export default function App() {
                   </>
                 )}
               </div>
-
-              {/* 1-tap Dialect Match Suggestion */}
-              {dialectMismatch && !pureMode && (
-                <div
-                  className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <span style={{color: 'var(--text-secondary)'}}>
-                    当前文章为{activeBook.dialect === 'cantonese' ? '粤语' : '普通话'}，推荐切换对应女声朗读
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => updateSettings({voiceId: recommendedVoiceForBook.id})}
-                    className="flex min-h-[34px] items-center gap-1 rounded-lg px-2.5 font-medium whitespace-nowrap"
-                    style={{
-                      backgroundColor: 'var(--accent)',
-                      color: 'var(--accent-fg)',
-                    }}
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    <span>切换为 {recommendedVoiceForBook.label}</span>
-                  </button>
-                </div>
-              )}
 
               <div
                 className="mt-6 h-px w-full"
@@ -772,9 +727,7 @@ export default function App() {
 
             <div className="min-w-0">
               <div className="truncate text-xs font-semibold leading-tight">
-                {usingGptSovits
-                  ? '本地 GPT-SoVITS'
-                  : `${activeVoice.name} · ${settings.geminiDirect.prebuiltVoice}`}
+                {usingGptSovits ? '本地 GPT-SoVITS' : activeGeminiVoiceName}
               </div>
               <div
                 className="truncate text-[10px] leading-tight"
@@ -785,7 +738,9 @@ export default function App() {
                     ? '自定义 /tts 直连'
                     : '未配置接口地址'
                   : settings.geminiDirect.apiKey.trim()
-                    ? `Gemini 直连 · ${activeVoice.dialect === 'cantonese' ? '粤语' : '普通话'}`
+                    ? settings.geminiDirect.model === 'gemini-3.8-flash-tts'
+                      ? 'Gemini 3.8 直连'
+                      : 'Gemini 2.5 直连'
                     : '点击填入 Gemini Key'}
               </div>
             </div>

@@ -1,11 +1,16 @@
 import {SAMPLE_BOOKS} from '../data/sampleBooks';
-import {GEMINI_PREBUILT_VOICES, GEMINI_TTS_MODELS, VOICE_PROFILES} from '../data/voices';
-import type {BookDocument, ReaderSettings} from '../types/reader';
+import {
+  DEFAULT_GEMINI_STYLE_PROMPT,
+  GEMINI_TTS_MODELS,
+  getBuiltInVoiceMeta,
+} from '../data/voices';
+import type {BookDocument, ExtendedVoiceItem, ReaderSettings} from '../types/reader';
 
 const BOOKS_KEY = 'qingyun_books_v1';
 const ACTIVE_BOOK_KEY = 'qingyun_active_book_v1';
-const SETTINGS_KEY = 'qingyun_settings_v3';
-const LEGACY_SETTINGS_KEY = 'qingyun_settings_v2';
+const SETTINGS_KEY = 'qingyun_settings_v4';
+const LEGACY_SETTINGS_KEYS = ['qingyun_settings_v3', 'qingyun_settings_v2'];
+const EXTENDED_VOICES_KEY = 'qingyun_extended_voices_v1';
 
 export const DEFAULT_SETTINGS: ReaderSettings = {
   theme: 'paper',
@@ -14,14 +19,16 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   lineHeight: 1.9,
   autoScroll: true,
   ttsMode: 'gemini',
-  voiceId: 'gemini-intellectual-yujie',
   playbackRate: 1.0,
   pitchOffset: 0,
   scriptMode: true,
   geminiDirect: {
     apiKey: '',
-    model: 'gemini-2.5-flash-preview-tts',
-    prebuiltVoice: 'Aoede',
+    model: 'gemini-3.8-flash-tts',
+    prebuiltVoice: 'Leda',
+    voiceDisplayName: 'Leda',
+    stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+    favoriteVoices: [],
   },
   customLocalTts: {
     endpointUrl: '',
@@ -40,7 +47,6 @@ export function loadBooks(): BookDocument[] {
     if (!Array.isArray(parsed) || parsed.length === 0) {
       return SAMPLE_BOOKS;
     }
-    // Ensure newly added built-in screenplay demo is available if user has old bookshelf
     const hasScriptDemo = parsed.some((b) => b.id === 'builtin-midnight-script');
     if (!hasScriptDemo) {
       const demo = SAMPLE_BOOKS.find((b) => b.id === 'builtin-midnight-script');
@@ -82,13 +88,19 @@ export function saveActiveBookId(id: string): void {
 
 export function loadSettings(): ReaderSettings {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY) ?? localStorage.getItem(LEGACY_SETTINGS_KEY);
+    let raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) {
+      for (const legacyKey of LEGACY_SETTINGS_KEYS) {
+        const legacyRaw = localStorage.getItem(legacyKey);
+        if (legacyRaw) {
+          raw = legacyRaw;
+          break;
+        }
+      }
+    }
     if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<ReaderSettings>;
 
-    const validVoice = VOICE_PROFILES.some((v) => v.id === parsed.voiceId)
-      ? parsed.voiceId!
-      : DEFAULT_SETTINGS.voiceId;
+    const parsed = JSON.parse(raw) as Partial<ReaderSettings> & {voiceId?: string};
 
     const validMode =
       parsed.ttsMode === 'gemini' || parsed.ttsMode === 'gptsovits'
@@ -99,22 +111,36 @@ export function loadSettings(): ReaderSettings {
       ? parsed.geminiDirect!.model
       : DEFAULT_SETTINGS.geminiDirect.model;
 
-    const validPrebuiltVoice = GEMINI_PREBUILT_VOICES.some(
-      (v) => v.id === parsed.geminiDirect?.prebuiltVoice,
-    )
-      ? parsed.geminiDirect!.prebuiltVoice
-      : DEFAULT_SETTINGS.geminiDirect.prebuiltVoice;
+    const savedPrebuiltVoice = parsed.geminiDirect?.prebuiltVoice?.trim();
+    const resolvedPrebuiltVoice = savedPrebuiltVoice || DEFAULT_SETTINGS.geminiDirect.prebuiltVoice;
+    const builtInMeta = getBuiltInVoiceMeta(resolvedPrebuiltVoice);
+    const resolvedDisplayName =
+      parsed.geminiDirect?.voiceDisplayName?.trim() ||
+      builtInMeta?.label ||
+      resolvedPrebuiltVoice;
+
+    const savedStylePrompt = parsed.geminiDirect?.stylePrompt;
+    const resolvedStylePrompt =
+      typeof savedStylePrompt === 'string' && savedStylePrompt.trim().length > 0
+        ? savedStylePrompt
+        : DEFAULT_GEMINI_STYLE_PROMPT;
+
+    const favoriteVoices = Array.isArray(parsed.geminiDirect?.favoriteVoices)
+      ? parsed.geminiDirect!.favoriteVoices.filter((x): x is string => typeof x === 'string')
+      : [];
 
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
       ttsMode: validMode,
-      voiceId: validVoice,
       geminiDirect: {
         ...DEFAULT_SETTINGS.geminiDirect,
         ...(parsed.geminiDirect ?? {}),
         model: validGeminiModel,
-        prebuiltVoice: validPrebuiltVoice,
+        prebuiltVoice: resolvedPrebuiltVoice,
+        voiceDisplayName: resolvedDisplayName,
+        stylePrompt: resolvedStylePrompt,
+        favoriteVoices,
       },
       customLocalTts: {
         ...DEFAULT_SETTINGS.customLocalTts,
@@ -129,6 +155,25 @@ export function loadSettings(): ReaderSettings {
 export function saveSettings(settings: ReaderSettings): void {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadExtendedVoices(): ExtendedVoiceItem[] {
+  try {
+    const raw = localStorage.getItem(EXTENDED_VOICES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ExtendedVoiceItem[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveExtendedVoices(voices: ExtendedVoiceItem[]): void {
+  try {
+    localStorage.setItem(EXTENDED_VOICES_KEY, JSON.stringify(voices));
   } catch {
     // ignore
   }
