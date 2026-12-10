@@ -1,2 +1,20 @@
-# yuejiandan-studio
-《越简单越难》iPhone 创作工作台：圆桌辩论播客、编剧讨论室、新手资料库与 Gemini Pro 协作桥
+<div align="center">
+<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
+</div>
+
+# Run and deploy your AI Studio app
+
+This contains everything you need to run your app locally.
+
+View your app in AI Studio: https://ai.studio/apps/327e4842-0a34-4098-820b-ec17a7c953cc
+
+## Run Locally
+
+**Prerequisites:**  Node.js
+
+
+1. Install dependencies:
+   `npm install`
+2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
+3. Run the app:
+   `npm run dev`
