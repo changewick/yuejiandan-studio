@@ -1,0 +1,6 @@
+{
+  "name": "清韵听书",
+  "description": "专为 iPhone 与桌面优化的中文有声文字阅读器，支持普通话与粤语悦耳女声朗读、纯净阅读视图、字体切换与四重护眼配色。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
