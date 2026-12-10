@@ -208,25 +208,26 @@ def build_melo(models_dir: Path) -> sherpa_onnx.OfflineTts | None:
         return None
 
 
-def build_piper_huayan(models_dir: Path) -> sherpa_onnx.OfflineTts | None:
+def build_vits_fanchen(models_dir: Path) -> sherpa_onnx.OfflineTts | None:
     try:
-        pdir = models_dir / "vits-piper-zh_CN-huayan-medium"
+        pdir = models_dir / "vits-zh-hf-fanchen-C"
         if not pdir.is_dir():
             return None
         cfg = sherpa_onnx.OfflineTtsConfig(
             model=sherpa_onnx.OfflineTtsModelConfig(
                 vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                    model=str(pdir / "zh_CN-huayan-medium.onnx"),
+                    model=str(pdir / "vits-zh-hf-fanchen-C.onnx"),
                     tokens=str(pdir / "tokens.txt"),
-                    data_dir=str(pdir / "espeak-ng-data"),
+                    lexicon=str(pdir / "lexicon.txt"),
                 ),
                 num_threads=2,
                 provider="cpu",
-            )
+            ),
+            rule_fsts=f"{pdir / 'phone.fst'},{pdir / 'date.fst'},{pdir / 'number.fst'}",
         )
         return sherpa_onnx.OfflineTts(cfg) if cfg.validate() else None
     except Exception as e:
-        print(f"[Piper skip] {e}")
+        print(f"[Fanchen skip] {e}")
         return None
 
 
@@ -273,6 +274,8 @@ def synth_zipvoice_clip(
     gen_cfg.speed = float(speed)
     gen_cfg.extra["min_char_in_sentence"] = "28"
     audio = tts.generate(normalize_zh_text(text), gen_cfg)
+    if len(audio.samples) == 0:
+        raise RuntimeError("ZipVoice generated empty audio")
     raw = out_mp3.with_suffix(".raw.wav")
     sf.write(str(raw), np.asarray(audio.samples, dtype=np.float32), audio.sample_rate)
     return ffmpeg_master_mp3(raw, out_mp3, eq_chain)
@@ -290,6 +293,8 @@ def synth_standard_sherpa_clip(
     gen_cfg.sid = sid
     gen_cfg.speed = speed
     audio = tts.generate(normalize_zh_text(text), gen_cfg)
+    if len(audio.samples) == 0:
+        raise RuntimeError("Sherpa model generated empty audio")
     raw = out_mp3.with_suffix(".raw.wav")
     sf.write(str(raw), np.asarray(audio.samples, dtype=np.float32), audio.sample_rate)
     return ffmpeg_master_mp3(raw, out_mp3, eq_chain)
@@ -514,52 +519,61 @@ def main() -> None:
         })
 
         # 3. MeloTTS-ZH（开源对比模型）
-        melo = build_melo(models_dir)
-        if melo:
-            dur3 = synth_standard_sherpa_clip(melo, audition_text_a, 1, 1.0, vdir / "open_melo_zh.mp3", eq_warm)
-            voices_out.append({
-                "id": "open_melo_zh",
-                "name": "MeloTTS-ZH · 亮丽播客腔",
-                "persona": "横向对比 · MyShell 开源 VITS",
-                "styleTag": "开源对比模型 1",
-                "desc": "MyShell 开源的中英混合女声底模，咬字清晰利落，偏资讯/知识类播客质感。",
-                "sampleText": audition_text_a,
-                "audioUrl": "./audio/voices/open_melo_zh.mp3",
-                "duration": round(dur3, 2),
-                "recipe": "vits-melo-tts-zh_en (sid=1)"
-            })
+        try:
+            melo = build_melo(models_dir)
+            if melo:
+                dur3 = synth_standard_sherpa_clip(melo, audition_text_a, 0, 1.0, vdir / "open_melo_zh.mp3", eq_warm)
+                voices_out.append({
+                    "id": "open_melo_zh",
+                    "name": "MeloTTS-ZH · 亮丽播客腔",
+                    "persona": "横向对比 · MyShell 开源 VITS",
+                    "styleTag": "开源对比模型 1",
+                    "desc": "MyShell 开源的中英混合女声底模，咬字清晰利落，偏资讯/知识类播客质感。",
+                    "sampleText": audition_text_a,
+                    "audioUrl": "./audio/voices/open_melo_zh.mp3",
+                    "duration": round(dur3, 2),
+                    "recipe": "vits-melo-tts-zh_en (sid=0)"
+                })
+        except Exception as e:
+            print(f"[Melo synth skip] {e}")
 
-        # 4. Piper-Huayan（开源对比模型）
-        piper = build_piper_huayan(models_dir)
-        if piper:
-            dur4 = synth_standard_sherpa_clip(piper, audition_text_b, 0, 1.0, vdir / "open_piper_huayan.mp3", eq_warm)
-            voices_out.append({
-                "id": "open_piper_huayan",
-                "name": "Piper-Huayan · 沉静有声书",
-                "persona": "横向对比 · Piper 开源中文女声",
-                "styleTag": "开源对比模型 2",
-                "desc": "轻量级开源中文女声，节奏平稳沉静，适合长篇小说正文朗读。",
-                "sampleText": audition_text_b,
-                "audioUrl": "./audio/voices/open_piper_huayan.mp3",
-                "duration": round(dur4, 2),
-                "recipe": "vits-piper-zh_CN-huayan-medium"
-            })
+        # 4. VITS-Fanchen-C（开源对比模型）
+        try:
+            fanchen = build_vits_fanchen(models_dir)
+            if fanchen:
+                dur4 = synth_standard_sherpa_clip(fanchen, audition_text_b, 100, 1.0, vdir / "open_fanchen_c.mp3", eq_warm)
+                voices_out.append({
+                    "id": "open_fanchen_c",
+                    "name": "VITS-Fanchen · 沉静有声书",
+                    "persona": "横向对比 · HuggingFace 开源中文 VITS",
+                    "styleTag": "开源对比模型 2",
+                    "desc": "开源中文多说话人 VITS 女声，节奏平稳沉静，适合长篇小说正文朗读。",
+                    "sampleText": audition_text_b,
+                    "audioUrl": "./audio/voices/open_fanchen_c.mp3",
+                    "duration": round(dur4, 2),
+                    "recipe": "vits-zh-hf-fanchen-C (sid=100)"
+                })
+        except Exception as e:
+            print(f"[Fanchen synth skip] {e}")
 
         # 5. Matcha-Baker（开源对比模型）
-        matcha = build_matcha_baker(models_dir)
-        if matcha:
-            dur5 = synth_standard_sherpa_clip(matcha, audition_text_b, 0, 1.0, vdir / "open_matcha_baker.mp3", eq_warm)
-            voices_out.append({
-                "id": "open_matcha_baker",
-                "name": "Matcha-Baker · 标贝温柔女声",
-                "persona": "横向对比 · Matcha Flow-Matching",
-                "styleTag": "开源对比模型 3",
-                "desc": "基于 Flow-Matching + Vocos 声码器的经典中文标贝女声，吐字标准温和。",
-                "sampleText": audition_text_b,
-                "audioUrl": "./audio/voices/open_matcha_baker.mp3",
-                "duration": round(dur5, 2),
-                "recipe": "matcha-icefall-zh-baker + vocos-22khz"
-            })
+        try:
+            matcha = build_matcha_baker(models_dir)
+            if matcha:
+                dur5 = synth_standard_sherpa_clip(matcha, audition_text_b, 0, 1.0, vdir / "open_matcha_baker.mp3", eq_warm)
+                voices_out.append({
+                    "id": "open_matcha_baker",
+                    "name": "Matcha-Baker · 标贝温柔女声",
+                    "persona": "横向对比 · Matcha Flow-Matching",
+                    "styleTag": "开源对比模型 3",
+                    "desc": "基于 Flow-Matching + Vocos 声码器的经典中文标贝女声，吐字标准温和。",
+                    "sampleText": audition_text_b,
+                    "audioUrl": "./audio/voices/open_matcha_baker.mp3",
+                    "duration": round(dur5, 2),
+                    "recipe": "matcha-icefall-zh-baker + vocos-22khz"
+                })
+        except Exception as e:
+            print(f"[Matcha synth skip] {e}")
 
         # 合成 JM 深夜语音匣（使用 JOK 素材2 温柔年上近场声波）
         jm_box_meta = []

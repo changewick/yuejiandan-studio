@@ -65,7 +65,7 @@ jobs:
         if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
         run: |
           python -m pip install --upgrade pip
-          pip install -U sherpa-onnx soundfile mutagen numpy faster-whisper
+          pip install -U sherpa-onnx soundfile mutagen numpy faster-whisper "av<14"
 
       - name: Cache Sherpa-ONNX Chinese & ZipVoice models
         if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/sherpa_models
-          key: sherpa-jok-multimodel-v1
+          key: sherpa-jok-multimodel-v2
 
       - name: Download open-source Chinese TTS models if cache missed
         if: >-
@@ -94,9 +94,9 @@ jobs:
           curl -fL --retry 3 -O https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2
           tar xf vits-melo-tts-zh_en.tar.bz2 && rm -f vits-melo-tts-zh_en.tar.bz2
 
-          # 3. Piper-Huayan (Contrast Model 2)
-          curl -fL --retry 3 -O https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-zh_CN-huayan-medium.tar.bz2
-          tar xf vits-piper-zh_CN-huayan-medium.tar.bz2 && rm -f vits-piper-zh_CN-huayan-medium.tar.bz2
+          # 3. VITS-ZH-Fanchen (Contrast Model 2, lexicon-based)
+          curl -fL --retry 3 -O https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-zh-hf-fanchen-C.tar.bz2
+          tar xf vits-zh-hf-fanchen-C.tar.bz2 && rm -f vits-zh-hf-fanchen-C.tar.bz2
 
           # 4. Matcha-Baker (Contrast Model 3)
           curl -fL --retry 3 -O https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-zh-baker.tar.bz2
