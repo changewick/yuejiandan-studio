@@ -185,61 +185,73 @@ def build_zipvoice(models_dir: Path) -> sherpa_onnx.OfflineTts:
 
 
 def build_melo(models_dir: Path) -> sherpa_onnx.OfflineTts | None:
-    mdir = models_dir / "vits-melo-tts-zh_en"
-    if not mdir.is_dir():
-        return None
-    cfg = sherpa_onnx.OfflineTtsConfig(
-        model=sherpa_onnx.OfflineTtsModelConfig(
-            vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                model=str(mdir / "model.onnx"),
-                lexicon=str(mdir / "lexicon.txt"),
-                tokens=str(mdir / "tokens.txt"),
-                dict_dir=str(mdir / "dict"),
+    try:
+        mdir = models_dir / "vits-melo-tts-zh_en"
+        if not mdir.is_dir():
+            return None
+        cfg = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                    model=str(mdir / "model.onnx"),
+                    lexicon=str(mdir / "lexicon.txt"),
+                    tokens=str(mdir / "tokens.txt"),
+                    dict_dir=str(mdir / "dict"),
+                ),
+                num_threads=2,
+                provider="cpu",
             ),
-            num_threads=2,
-            provider="cpu",
-        ),
-        rule_fsts=f"{mdir / 'phone.fst'},{mdir / 'date.fst'},{mdir / 'number.fst'}",
-    )
-    return sherpa_onnx.OfflineTts(cfg) if cfg.validate() else None
+            rule_fsts=f"{mdir / 'phone.fst'},{mdir / 'date.fst'},{mdir / 'number.fst'}",
+        )
+        return sherpa_onnx.OfflineTts(cfg) if cfg.validate() else None
+    except Exception as e:
+        print(f"[Melo skip] {e}")
+        return None
 
 
 def build_piper_huayan(models_dir: Path) -> sherpa_onnx.OfflineTts | None:
-    pdir = models_dir / "vits-piper-zh_CN-huayan-medium"
-    if not pdir.is_dir():
-        return None
-    cfg = sherpa_onnx.OfflineTtsConfig(
-        model=sherpa_onnx.OfflineTtsModelConfig(
-            vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                model=str(pdir / "zh_CN-huayan-medium.onnx"),
-                tokens=str(pdir / "tokens.txt"),
-                data_dir=str(pdir / "espeak-ng-data"),
-            ),
-            num_threads=2,
-            provider="cpu",
+    try:
+        pdir = models_dir / "vits-piper-zh_CN-huayan-medium"
+        if not pdir.is_dir():
+            return None
+        cfg = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                    model=str(pdir / "zh_CN-huayan-medium.onnx"),
+                    tokens=str(pdir / "tokens.txt"),
+                    data_dir=str(pdir / "espeak-ng-data"),
+                ),
+                num_threads=2,
+                provider="cpu",
+            )
         )
-    )
-    return sherpa_onnx.OfflineTts(cfg) if cfg.validate() else None
+        return sherpa_onnx.OfflineTts(cfg) if cfg.validate() else None
+    except Exception as e:
+        print(f"[Piper skip] {e}")
+        return None
 
 
 def build_matcha_baker(models_dir: Path) -> sherpa_onnx.OfflineTts | None:
-    bdir = models_dir / "matcha-icefall-zh-baker"
-    if not bdir.is_dir():
-        return None
-    cfg = sherpa_onnx.OfflineTtsConfig(
-        model=sherpa_onnx.OfflineTtsModelConfig(
-            matcha=sherpa_onnx.OfflineTtsMatchaModelConfig(
-                acoustic_model=str(bdir / "model-steps-3.onnx"),
-                vocoder=str(models_dir / "vocos-22khz-univ.onnx"),
-                tokens=str(bdir / "tokens.txt"),
-                lexicon=str(bdir / "lexicon.txt"),
+    try:
+        bdir = models_dir / "matcha-icefall-zh-baker"
+        if not bdir.is_dir():
+            return None
+        cfg = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                matcha=sherpa_onnx.OfflineTtsMatchaModelConfig(
+                    acoustic_model=str(bdir / "model-steps-3.onnx"),
+                    vocoder=str(models_dir / "vocos-22khz-univ.onnx"),
+                    tokens=str(bdir / "tokens.txt"),
+                    lexicon=str(bdir / "lexicon.txt"),
+                ),
+                num_threads=2,
+                provider="cpu",
             ),
-            num_threads=2,
-            provider="cpu",
-        ),
-        rule_fsts=f"{bdir / 'phone.fst'},{bdir / 'date.fst'},{bdir / 'number.fst'}",
-    )
-    return sherpa_onnx.OfflineTts(cfg) if cfg.validate() else None
+            rule_fsts=f"{bdir / 'phone.fst'},{bdir / 'date.fst'},{bdir / 'number.fst'}",
+        )
+        return sherpa_onnx.OfflineTts(cfg) if cfg.validate() else None
+    except Exception as e:
+        print(f"[Matcha skip] {e}")
+        return None
 
 
 def synth_zipvoice_clip(
@@ -253,11 +265,12 @@ def synth_zipvoice_clip(
     eq_chain: str,
 ) -> float:
     gen_cfg = sherpa_onnx.GenerationConfig()
-    gen_cfg.reference_audio = ref_audio
-    gen_cfg.reference_sample_rate = ref_sr
+    gen_cfg.sid = 0
+    gen_cfg.reference_audio = ref_audio.tolist()
+    gen_cfg.reference_sample_rate = int(ref_sr)
     gen_cfg.reference_text = ref_text
     gen_cfg.num_steps = 4
-    gen_cfg.speed = speed
+    gen_cfg.speed = float(speed)
     gen_cfg.extra["min_char_in_sentence"] = "28"
     audio = tts.generate(normalize_zh_text(text), gen_cfg)
     raw = out_mp3.with_suffix(".raw.wav")
