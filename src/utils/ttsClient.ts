@@ -1,12 +1,17 @@
-import {getVoiceById} from '../data/voices';
+import {
+  BUILTIN_FEMALE_VOICE_IDS,
+  DEFAULT_GEMINI_STYLE_PROMPT,
+} from '../data/voices';
 import type {
   CustomLocalTtsConfig,
+  ExtendedVoiceItem,
   GeminiDirectConfig,
   GeminiTtsModel,
 } from '../types/reader';
 import {parseScreenplayParagraph} from './scriptParser';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const GEMINI_VOICES_URL = 'https://generativelanguage.googleapis.com/v1beta/voices';
 
 function buildPitchDescriptor(pitchOffset: number): string {
   if (pitchOffset <= -3) return 'slightly deeper, richer warm lower register';
@@ -75,8 +80,8 @@ function pcm16ToWavBlob(
   view.setUint32(4, 36 + dataSize, true);
   writeString(8, 'WAVE');
   writeString(12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // AudioFormat = 1 (PCM)
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
   view.setUint16(22, numChannels, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, byteRate, true);
@@ -115,6 +120,229 @@ export function base64AudioToWavBlob(base64Data: string, mimeType?: string): Blo
   return pcm16ToWavBlob(bytes, sampleRate, 1, 16);
 }
 
+// ============================================================================
+// Extended Voice Library (GET https://generativelanguage.googleapis.com/v1beta/voices)
+// ============================================================================
+
+interface RawGeminiVoice {
+  id?: string;
+  name?: string;
+  display_name?: string;
+  displayName?: string;
+  type?: string;
+  voice_type?: string;
+  voiceType?: string;
+  gender?: string;
+  language_code?: string;
+  languageCode?: string;
+  language_codes?: string[];
+  languageCodes?: string[];
+  region_code?: string;
+  regionCode?: string;
+  accent?: string;
+  persona?: string;
+  pitch?: string;
+  context?: string;
+  description?: string;
+}
+
+interface GeminiListVoicesResponse {
+  voices?: RawGeminiVoice[];
+  next_page_token?: string;
+  nextPageToken?: string;
+  error?: {
+    code?: number;
+    message?: string;
+  };
+}
+
+function normalizeGeminiVoice(raw: RawGeminiVoice): ExtendedVoiceItem | null {
+  const nameTail = raw.name ? raw.name.replace(/^voices\//, '') : '';
+  const id = (raw.id || nameTail || raw.display_name || raw.displayName || '').trim();
+  if (!id) return null;
+
+  const displayName = (raw.display_name || raw.displayName || id).trim();
+  const codeCandidates = [
+    raw.language_code,
+    raw.languageCode,
+    ...(raw.language_codes ?? []),
+    ...(raw.languageCodes ?? []),
+  ]
+    .map((c) => (typeof c === 'string' ? c.trim() : ''))
+    .filter(Boolean);
+
+  const preferredZhCode = codeCandidates.find((c) => /^(zh|cmn)/i.test(c) && !/^(yue|zh-hk)/i.test(c));
+  const languageCode = preferredZhCode || codeCandidates[0] || '';
+
+  return {
+    id,
+    displayName,
+    gender: (raw.gender || '').trim().toLowerCase(),
+    languageCode,
+    regionCode: (raw.region_code || raw.regionCode || '').trim(),
+    accent: (raw.accent || '').trim(),
+    persona: (raw.persona || '').trim(),
+    pitch: (raw.pitch || '').trim().toLowerCase(),
+    context: (raw.context || '').trim(),
+    description: (raw.description || '').trim(),
+    voiceType: (raw.type || raw.voice_type || raw.voiceType || 'prebuilt').trim().toLowerCase(),
+  };
+}
+
+export function isChineseMandarinVoice(voice: ExtendedVoiceItem): boolean {
+  const lang = voice.languageCode.toLowerCase();
+  const region = voice.regionCode.toUpperCase();
+  const textBlob = `${voice.displayName} ${voice.accent} ${voice.description} ${voice.id}`.toLowerCase();
+
+  // Exclude explicit Cantonese-only tags so Mandarin/Chinese results stay clean
+  if (
+    lang.startsWith('yue') ||
+    lang === 'zh-hk' ||
+    /cantonese|粤语|廣東話|广东话/.test(textBlob)
+  ) {
+    return false;
+  }
+
+  return (
+    lang.startsWith('zh') ||
+    lang.startsWith('cmn') ||
+    region === 'CN' ||
+    region === 'TW' ||
+    region === 'SG' ||
+    /mandarin|chinese|普通话|中文|国语|华语|putonghua/.test(textBlob)
+  );
+}
+
+export function isFemaleOrNeutralVoice(voice: ExtendedVoiceItem): boolean {
+  if (voice.gender === 'male' || voice.gender === 'm') return false;
+  if (voice.gender === 'female' || voice.gender === 'f') return true;
+  if (BUILTIN_FEMALE_VOICE_IDS.has(voice.id)) return true;
+  // If gender is omitted in API response, keep unless clearly male-labeled
+  return true;
+}
+
+async function fetchVoicesPages(
+  apiKey: string,
+  extraParams: Record<string, string>,
+  maxPages = 5,
+): Promise<ExtendedVoiceItem[]> {
+  const collected: ExtendedVoiceItem[] = [];
+  let pageToken = '';
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const url = new URL(GEMINI_VOICES_URL);
+    url.searchParams.set('key', apiKey);
+    url.searchParams.set('page_size', '200');
+    for (const [k, v] of Object.entries(extraParams)) {
+      if (v) url.searchParams.set(k, v);
+    }
+    if (pageToken) {
+      url.searchParams.set('page_token', pageToken);
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), {method: 'GET'});
+    } catch {
+      throw new Error('无法连接 Google Voices 接口，请检查当前网络环境后重试。');
+    }
+
+    const data = (await res.json().catch(() => null)) as GeminiListVoicesResponse | null;
+    if (!res.ok) {
+      const apiMsg = data?.error?.message ?? `HTTP ${res.status}`;
+      const err = new Error(apiMsg) as Error & {httpStatus?: number};
+      err.httpStatus = res.status;
+      throw err;
+    }
+
+    for (const raw of data?.voices ?? []) {
+      const item = normalizeGeminiVoice(raw);
+      if (item) collected.push(item);
+    }
+
+    const next = (data?.next_page_token || data?.nextPageToken || '').trim();
+    if (!next) break;
+    pageToken = next;
+  }
+
+  return collected;
+}
+
+/**
+ * Queries GET https://generativelanguage.googleapis.com/v1beta/voices with the user's Gemini API Key,
+ * prioritizing Chinese/Mandarin female voices from the Extended Voice Library while retaining all
+ * female prebuilt voices so the user can filter, favorite, and audition any of them.
+ */
+export async function fetchGeminiVoiceLibrary(apiKeyInput: string): Promise<ExtendedVoiceItem[]> {
+  const apiKey = apiKeyInput.trim();
+  if (!apiKey) {
+    throw new Error('请先填入你的 Gemini API Key（AIza...），再加载官方语音库。');
+  }
+
+  const byId = new Map<string, ExtendedVoiceItem>();
+  const addItems = (items: ExtendedVoiceItem[]) => {
+    for (const item of items) {
+      if (isFemaleOrNeutralVoice(item)) {
+        const existing = byId.get(item.id);
+        byId.set(item.id, existing ? {...existing, ...item} : item);
+      }
+    }
+  };
+
+  try {
+    // Query Chinese/Mandarin female voices directly + general female catalog in parallel
+    const results = await Promise.allSettled([
+      fetchVoicesPages(apiKey, {gender: 'female', language_code: 'zh-CN'}, 3),
+      fetchVoicesPages(apiKey, {gender: 'female', language_code: 'cmn-CN'}, 2),
+      fetchVoicesPages(apiKey, {type: 'prebuilt', gender: 'female'}, 4),
+    ]);
+
+    let anySuccess = false;
+    let firstFatalError: (Error & {httpStatus?: number}) | null = null;
+
+    for (const result of results) {
+      if (result.status === 'fulfilled') {
+        anySuccess = true;
+        addItems(result.value);
+      } else {
+        const err = result.reason as Error & {httpStatus?: number};
+        if (err?.httpStatus === 401 || err?.httpStatus === 403) {
+          firstFatalError = err;
+        }
+      }
+    }
+
+    if (firstFatalError && !anySuccess) {
+      throw firstFatalError;
+    }
+
+    // Fallback to unfiltered GET /v1beta/voices if filtered queries returned empty or 400
+    if (byId.size === 0) {
+      const unfiltered = await fetchVoicesPages(apiKey, {}, 4);
+      addItems(unfiltered);
+    }
+  } catch (err) {
+    const status = (err as {httpStatus?: number})?.httpStatus;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (status === 401 || status === 403 || /api key|permission|invalid/i.test(rawMsg)) {
+      throw new Error('Gemini API Key 无效或无权限，请核对密钥（需以 AIza 开头）后重试。');
+    }
+    throw new Error(`加载官方语音库失败：${rawMsg}`);
+  }
+
+  // Sort: Chinese/Mandarin voices first, then custom/extended voices, then alphabetical
+  return Array.from(byId.values()).sort((a, b) => {
+    const aZh = isChineseMandarinVoice(a) ? 0 : 1;
+    const bZh = isChineseMandarinVoice(b) ? 0 : 1;
+    if (aZh !== bZh) return aZh - bZh;
+    return a.displayName.localeCompare(b.displayName, 'zh-CN');
+  });
+}
+
+// ============================================================================
+// TTS Synthesis (Gemini Direct + GPT-SoVITS)
+// ============================================================================
+
 interface GeminiRestResponse {
   candidates?: Array<{
     content?: {
@@ -133,12 +361,30 @@ interface GeminiRestResponse {
   };
 }
 
+function buildVoiceConfig(voiceNameOrId: string, useDirectVoiceField = false) {
+  if (
+    useDirectVoiceField ||
+    voiceNameOrId.startsWith('voice_') ||
+    voiceNameOrId.startsWith('voicekey_')
+  ) {
+    return {
+      voice: voiceNameOrId,
+    };
+  }
+  return {
+    prebuiltVoiceConfig: {
+      voiceName: voiceNameOrId,
+    },
+  };
+}
+
 async function requestGeminiModel(params: {
   apiKey: string;
   model: GeminiTtsModel;
   prebuiltVoice: string;
   spokenText: string;
   style: string;
+  useDirectVoiceField?: boolean;
 }): Promise<Blob> {
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
 
@@ -146,12 +392,11 @@ async function requestGeminiModel(params: {
   if (params.model === 'gemini-3.8-flash-tts') {
     partPayload = {
       text: params.spokenText,
-      speechMetadata: {
+      speech_metadata: {
         style: params.style,
       },
     };
   } else {
-    // gemini-2.5-flash-preview-tts reads director-style prompt prefix cleanly without XML tags
     const cleanText = params.spokenText
       .replace(/<(breath|laugh|gasp)>/gi, '……')
       .replace(/\s{2,}/g, ' ')
@@ -171,11 +416,7 @@ async function requestGeminiModel(params: {
     generationConfig: {
       responseModalities: ['AUDIO'],
       speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: {
-            voiceName: params.prebuiltVoice,
-          },
-        },
+        voiceConfig: buildVoiceConfig(params.prebuiltVoice, params.useDirectVoiceField),
       },
     },
   };
@@ -215,7 +456,6 @@ async function requestGeminiModel(params: {
  */
 export async function synthesizeGeminiDirect(params: {
   text: string;
-  voiceId: string;
   pitchOffset: number;
   scriptMode: boolean;
   geminiDirect: GeminiDirectConfig;
@@ -225,12 +465,9 @@ export async function synthesizeGeminiDirect(params: {
     throw new Error('请先点击左下角「语音设置」，填入你的 Gemini API Key（AIza...）后再朗读。');
   }
 
-  const voice = getVoiceById(params.voiceId);
   let finalText = params.text.trim();
-  const styleParts: string[] = [
-    `Speak in ${voice.languageHint}.`,
-    voice.stylePrompt,
-  ];
+  const baseStyle = params.geminiDirect.stylePrompt.trim() || DEFAULT_GEMINI_STYLE_PROMPT;
+  const styleParts: string[] = [baseStyle];
 
   const pitchHint = buildPitchDescriptor(params.pitchOffset);
   if (pitchHint) {
@@ -256,7 +493,7 @@ export async function synthesizeGeminiDirect(params: {
     throw new Error('当前段落没有可朗读的台词正文。');
   }
 
-  const style = styleParts.join(' ');
+  const style = styleParts.join('；');
   const primaryModel = params.geminiDirect.model;
   const fallbackModel: GeminiTtsModel =
     primaryModel === 'gemini-3.8-flash-tts'
@@ -275,8 +512,28 @@ export async function synthesizeGeminiDirect(params: {
     const status = (err as {httpStatus?: number})?.httpStatus;
     const rawMsg = err instanceof Error ? err.message : String(err);
 
-    // If selected model is not available on user's key (404/400), automatically try fallback model once
-    if (status === 404 || (status === 400 && primaryModel === 'gemini-3.8-flash-tts')) {
+    // If Extended Voice Library ID requires voiceConfig.voice instead of prebuiltVoiceConfig
+    if (
+      status === 400 &&
+      primaryModel === 'gemini-3.8-flash-tts' &&
+      /voice|prebuilt/i.test(rawMsg)
+    ) {
+      try {
+        return await requestGeminiModel({
+          apiKey,
+          model: primaryModel,
+          prebuiltVoice: params.geminiDirect.prebuiltVoice,
+          spokenText: finalText,
+          style,
+          useDirectVoiceField: true,
+        });
+      } catch {
+        // continue to model fallback
+      }
+    }
+
+    // If selected model is not enabled on user's key (404 / 400), automatically try fallback model once
+    if (status === 404 || status === 400) {
       try {
         return await requestGeminiModel({
           apiKey,
@@ -365,7 +622,6 @@ export async function synthesizeGptSovits(params: {
     throw new Error('GPT-SoVITS 返回了空音频，请检查服务端日志。');
   }
 
-  // Ensure iOS Safari recognizes the MIME type even if server responds with application/octet-stream
   if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
     return new Blob([rawBlob], {type: 'audio/wav'});
   }

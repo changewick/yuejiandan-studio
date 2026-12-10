@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {getVoiceById} from '../data/voices';
+import {DEFAULT_AUDITION_TEXT} from '../data/voices';
 import type {BookDocument, ReaderSettings} from '../types/reader';
 import {
   buildAudioCacheKey,
@@ -156,7 +156,6 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       rawText: string,
       opts: {
         ttsMode: ReaderSettings['ttsMode'];
-        voiceId: string;
         pitchOffset: number;
         scriptMode: boolean;
         geminiDirect: ReaderSettings['geminiDirect'];
@@ -179,8 +178,8 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
             `script:${opts.scriptMode ? '1' : '0'}`,
           ].join('|')
         : [
-            opts.voiceId,
             opts.geminiDirect.prebuiltVoice,
+            opts.geminiDirect.stylePrompt.trim(),
             `script:${opts.scriptMode ? '1' : '0'}`,
           ].join('|');
 
@@ -216,7 +215,6 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
             })
           : await synthesizeGeminiDirect({
               text: rawText,
-              voiceId: opts.voiceId,
               pitchOffset: opts.pitchOffset,
               scriptMode: opts.scriptMode,
               geminiDirect: opts.geminiDirect,
@@ -269,7 +267,6 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           }
           return fetchParagraphAudioBlob(text, {
             ttsMode: currentSettings.ttsMode,
-            voiceId: currentSettings.voiceId,
             pitchOffset: currentSettings.pitchOffset,
             scriptMode: currentSettings.scriptMode,
             geminiDirect: currentSettings.geminiDirect,
@@ -324,8 +321,10 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       setActiveParagraph(index);
       onParagraphChange(index);
 
-      const voice = getVoiceById(currentSettings.voiceId);
       const isGptSovits = currentSettings.ttsMode === 'gptsovits';
+      const activeVoiceLabel =
+        currentSettings.geminiDirect.voiceDisplayName ||
+        currentSettings.geminiDirect.prebuiltVoice;
 
       // Sync iPhone Lock Screen & Control Center metadata
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -334,7 +333,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
             title: targetBook.title,
             artist: isGptSovits
               ? '本地 GPT-SoVITS 朗读'
-              : `${voice.name} · Gemini (${currentSettings.geminiDirect.prebuiltVoice})`,
+              : `${activeVoiceLabel} · Gemini TTS`,
             album: '清韵听书',
             artwork: [
               {src: `${import.meta.env.BASE_URL}pwa-192x192.png`, sizes: '192x192', type: 'image/png'},
@@ -372,7 +371,6 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       try {
         const blob = await fetchParagraphAudioBlob(rawText, {
           ttsMode: currentSettings.ttsMode,
-          voiceId: voice.id,
           pitchOffset: currentSettings.pitchOffset,
           scriptMode: effectiveScriptMode,
           geminiDirect: currentSettings.geminiDirect,
@@ -538,11 +536,10 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     return () => window.clearInterval(interval);
   }, [sleepMinutesRemaining, stopAllPlayback]);
 
-  // Audition Gemini persona or GPT-SoVITS local endpoint inside the Voice Picker drawer
+  // Audition any built-in/extended Gemini voice or GPT-SoVITS local endpoint inside the Voice Picker drawer
   const previewVoice = useCallback(
     async (voiceId: string) => {
       const isGptSovitsTest = voiceId === 'gptsovits-preview';
-      const voice = getVoiceById(voiceId);
       stopAllPlayback();
       unlockAudioForIOS();
       setError(null);
@@ -554,14 +551,18 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       try {
         const sampleText = isGptSovitsTest
           ? '你好，这是清韵听书本地 GPT-SoVITS 语音连接测试，听到这句话说明配置已经成功。'
-          : voice.sampleText;
+          : DEFAULT_AUDITION_TEXT;
 
         const blob = await fetchParagraphAudioBlob(sampleText, {
           ttsMode: isGptSovitsTest ? 'gptsovits' : 'gemini',
-          voiceId: voice.id,
           pitchOffset: currentSettings.pitchOffset,
-          scriptMode: !isGptSovitsTest,
-          geminiDirect: currentSettings.geminiDirect,
+          scriptMode: false,
+          geminiDirect: {
+            ...currentSettings.geminiDirect,
+            prebuiltVoice: isGptSovitsTest
+              ? currentSettings.geminiDirect.prebuiltVoice
+              : voiceId,
+          },
           customLocalTts: currentSettings.customLocalTts,
         });
         if (playbackSessionRef.current !== sessionId) return;
@@ -595,14 +596,12 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     setIsExporting(true);
     setError(null);
     try {
-      const voice = getVoiceById(currentSettings.voiceId);
       const textToExport =
         currentBook.paragraphs[activeParagraphRef.current] ?? currentBook.paragraphs[0];
       if (!textToExport) return;
 
       const blob = await fetchParagraphAudioBlob(textToExport, {
         ttsMode: currentSettings.ttsMode,
-        voiceId: voice.id,
         pitchOffset: currentSettings.pitchOffset,
         scriptMode: currentSettings.scriptMode,
         geminiDirect: currentSettings.geminiDirect,
@@ -616,7 +615,8 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       const label =
         currentSettings.ttsMode === 'gptsovits'
           ? 'GPT-SoVITS'
-          : `${voice.name}-${currentSettings.geminiDirect.prebuiltVoice}`;
+          : currentSettings.geminiDirect.voiceDisplayName ||
+            currentSettings.geminiDirect.prebuiltVoice;
       a.download = `${currentBook.title.slice(0, 16)}-第${activeParagraphRef.current + 1}段-${label}.${ext}`;
       document.body.appendChild(a);
       a.click();

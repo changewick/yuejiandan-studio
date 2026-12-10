@@ -1,42 +1,32 @@
 import type {
   FontMeta,
-  GeminiPrebuiltVoice,
+  GeminiPrebuiltVoiceMeta,
   GeminiTtsModel,
   ThemeMeta,
-  VoiceProfile,
 } from '../types/reader';
 
-export interface GeminiPrebuiltVoiceMeta {
-  id: GeminiPrebuiltVoice;
-  label: string;
-  tag: string;
-  hint: string;
-}
+export const DEFAULT_GEMINI_STYLE_PROMPT =
+  '年轻温柔、自然松弛的现代中文女声，语速适中，避免播音腔';
 
-export const GEMINI_PREBUILT_VOICES: GeminiPrebuiltVoiceMeta[] = [
+export const DEFAULT_AUDITION_TEXT =
+  '你好呀，忙完这一阵，不妨把灯调暗一点，放松下来听我慢慢把这段故事念给你听。';
+
+export const STYLE_PRESET_CHIPS: Array<{label: string; prompt: string}> = [
   {
-    id: 'Aoede',
-    label: 'Aoede',
-    tag: '温婉灵动',
-    hint: '自然清润、富有温度的免费预置女声，适合小说与对话',
+    label: '自然松弛（默认）',
+    prompt: DEFAULT_GEMINI_STYLE_PROMPT,
   },
   {
-    id: 'Kore',
-    label: 'Kore',
-    tag: '知性御姐',
-    hint: '沉稳优雅、中低频饱满的女声，适合散文与剧本朗读',
+    label: '睡前轻柔陪伴',
+    prompt: '年轻温柔、轻声贴耳的深夜伴读女声，语速偏慢、呼吸感自然松弛，不端着不朗诵',
   },
   {
-    id: 'Leda',
-    label: 'Leda',
-    tag: '清雅柔和',
-    hint: '轻柔明净、娓娓道来的叙述女声，久听不累',
+    label: '朋友聊天感',
+    prompt: '像二十多岁女生和朋友轻松聊天一样自然口语化，语气轻快温柔，完全避免播音腔',
   },
   {
-    id: 'Zephyr',
-    label: 'Zephyr',
-    tag: '轻柔陪伴',
-    hint: '细腻轻盈、带气声松弛感的睡前伴读女声',
+    label: '细腻剧本对白',
+    prompt: '现代都市生活流对白感，年轻女声、情绪细腻真实、贴近口语呼吸，避免广播朗诵腔',
   },
 ];
 
@@ -48,73 +38,132 @@ export interface GeminiModelMeta {
 
 export const GEMINI_TTS_MODELS: GeminiModelMeta[] = [
   {
-    id: 'gemini-2.5-flash-preview-tts',
-    label: 'gemini-2.5-flash-preview-tts',
-    hint: '官方免费层稳定可用（推荐）',
-  },
-  {
     id: 'gemini-3.8-flash-tts',
     label: 'gemini-3.8-flash-tts',
-    hint: '前沿高表现力（不可用时自动回退 2.5）',
+    hint: '旗舰自然度 · 支持 speech_metadata.style（推荐）',
+  },
+  {
+    label: 'gemini-2.5-flash-preview-tts',
+    id: 'gemini-2.5-flash-preview-tts',
+    hint: '经典免费层稳定版（3.8 不可用时自动兼容）',
   },
 ];
 
-export const VOICE_PROFILES: VoiceProfile[] = [
+/**
+ * Built-in female prebuilt voices, ordered to prioritize younger, natural, non-announcer voices.
+ * Cantonese default items have been intentionally removed.
+ */
+export const GEMINI_PREBUILT_VOICES: GeminiPrebuiltVoiceMeta[] = [
   {
-    id: 'gemini-intellectual-yujie',
-    name: '知性温柔御姐',
-    subtitle: '普通话 · 温润从容',
-    dialect: 'mandarin',
-    locale: 'zh-CN',
-    defaultPrebuiltVoice: 'Kore',
-    languageHint: 'Standard Mandarin Chinese (普通话)',
-    stylePrompt:
-      'Mature, intellectual, gentle Chinese woman in her early 30s (知性温柔御姐). Warm, poised, velvety smooth mid-low resonance, unhurried literary storytelling cadence, calm and reassuring late-night radio companion tone in natural Mandarin Chinese.',
+    id: 'Leda',
+    label: 'Leda',
+    tag: '青春自然',
+    ageFeel: '偏年轻 · 首选',
+    hint: '清澈灵动的年轻女声，天然自带亲和力，读日常对话与现代小说不显老气。',
     featured: true,
-    description: '温润从容、极具质感的中低频女声，吐字优雅笃定，如深夜知己轻声细语，适合剧本、散文与长篇听书。',
-    sampleText: '（轻笑）忙了一整天了吧？把灯调暗一点，今晚的故事，我慢慢念给你听。',
   },
   {
-    id: 'gemini-whisper-companion',
-    name: '低语陪伴',
-    subtitle: '普通话 · 睡前轻声',
-    dialect: 'mandarin',
-    locale: 'zh-CN',
-    defaultPrebuiltVoice: 'Aoede',
-    languageHint: 'Standard Mandarin Chinese (普通话)',
-    stylePrompt:
-      'Soft, intimate, close-mic whispering Chinese female companion (低语陪伴). Delicate breathy warmth, ultra-gentle slow bedtime cadence, soothing tender whisper that feels close and comforting in natural Mandarin Chinese.',
+    id: 'Zephyr',
+    label: 'Zephyr',
+    tag: '轻盈明快',
+    ageFeel: '偏年轻 · 通透',
+    hint: '音色轻透柔和、带微弱呼吸松弛感，适合轻松故事与深夜伴读。',
     featured: true,
-    description: '贴耳气声与柔和慢拍交织的治愈女声，细腻轻柔、情绪包裹感强，专为睡前陪伴与情感剧本调校。',
-    sampleText: '（低声）外面的风已经停了，（停顿）闭上眼睛吧，我就在这里陪着你。',
   },
   {
-    id: 'gemini-cantonese-yujie',
-    name: '温润粤韵御姐',
-    subtitle: '香港粤语 · 电台质感',
-    dialect: 'cantonese',
-    locale: 'zh-HK',
-    defaultPrebuiltVoice: 'Leda',
-    languageHint: 'Authentic Hong Kong Cantonese (香港粤语)',
-    stylePrompt:
-      'Warm, poised, intellectual Hong Kong Cantonese female voice (温润粤韵御姐). Natural authentic Hong Kong Cantonese pronunciation and melodic intonation, gentle mature late-night radio warmth, smooth unhurried cadence.',
-    description: '自然典雅的香港粤语御姐声线，语调柔和舒展、富有深夜港风电台质感，读粤语散文与故事格外动人。',
-    sampleText: '（轻叹）夜晚维港嘅风好舒服，泡一杯热茶，等我用温柔嘅广东话陪你慢慢听。',
+    id: 'Aoede',
+    label: 'Aoede',
+    tag: '温柔轻风',
+    ageFeel: '自然 · 娓娓道来',
+    hint: '温婉灵动如轻风拂面，像身边朋友聊天讲故事，自然松弛不端着。',
+    featured: true,
   },
   {
-    id: 'gemini-cantonese-whisper',
-    name: '轻柔粤语陪伴',
-    subtitle: '香港粤语 · 深夜低语',
-    dialect: 'cantonese',
-    locale: 'zh-HK',
-    defaultPrebuiltVoice: 'Zephyr',
-    languageHint: 'Authentic Hong Kong Cantonese (香港粤语)',
-    stylePrompt:
-      'Soft, tender, close-mic gentle Hong Kong Cantonese female voice (轻柔粤语陪伴). Soothing bedtime whisper, intimate breathy softness, slow comforting storytelling tone in authentic Hong Kong Cantonese.',
-    description: '轻声细语的香港粤语睡前伴读女声，温柔细腻、节奏舒缓，适合安静的夜晚慢慢聆听。',
-    sampleText: '（低声）夜深啦，唔使再谂咁多嘢，（停顿）听住呢段故事，安心瞓个好觉。',
+    id: 'Callirrhoe',
+    label: 'Callirrhoe',
+    tag: '随和松弛',
+    ageFeel: '邻家 · 去播音腔',
+    hint: '松弛随和、生活化口语感很强，几乎没有传统播音腔或配音腔。',
+    featured: true,
+  },
+  {
+    id: 'Kore',
+    label: 'Kore',
+    tag: '知性温和',
+    ageFeel: '清朗 · 笃定',
+    hint: '中频饱满、吐字干净克制，适合情感散文、人物内心独白与长篇听书。',
+    featured: true,
+  },
+  {
+    id: 'Sulafat',
+    label: 'Sulafat',
+    tag: '温暖贴心',
+    ageFeel: '亲切 · 治愈',
+    hint: '带有温暖安抚感的女声，语气诚恳柔和，久听不累。',
+  },
+  {
+    id: 'Autonoe',
+    label: 'Autonoe',
+    tag: '明朗流畅',
+    ageFeel: '年轻 · 清亮',
+    hint: '明亮流畅的日常叙述女声，节奏舒展自然。',
+  },
+  {
+    id: 'Despina',
+    label: 'Despina',
+    tag: '丝滑细腻',
+    ageFeel: '柔滑 · 夜间',
+    hint: '声线细腻顺滑、富有夜间电台伴读质感。',
+  },
+  {
+    id: 'Vindemiatrix',
+    label: 'Vindemiatrix',
+    tag: '轻柔舒缓',
+    ageFeel: '安静 · 睡前',
+    hint: '轻声慢拍、低刺激度，适合睡前闭眼静听。',
+  },
+  {
+    id: 'Achernar',
+    label: 'Achernar',
+    tag: '柔声轻语',
+    ageFeel: '轻柔 · 陪伴',
+    hint: '温柔低语感女声，情绪包裹感强。',
+  },
+  {
+    id: 'Laomedeia',
+    label: 'Laomedeia',
+    tag: '活泼灵动',
+    ageFeel: '年轻 · 轻快',
+    hint: '轻快活泼的女声，适合轻松日常与俏皮对话。',
+  },
+  {
+    id: 'Erinome',
+    label: 'Erinome',
+    tag: '清透利落',
+    ageFeel: '干净 · 清晰',
+    hint: '咬字清透、流畅稳定，适合现代随笔与资讯。',
+  },
+  {
+    id: 'Pulcherrima',
+    label: 'Pulcherrima',
+    tag: '明朗表现',
+    ageFeel: '饱满 · 戏剧感',
+    hint: '声音明朗清脆，对情绪起伏与剧本台词表现力较强。',
+  },
+  {
+    id: 'Gacrux',
+    label: 'Gacrux',
+    tag: '沉稳叙事',
+    ageFeel: '成熟 · 故事感',
+    hint: '沉稳舒展、富有叙事厚度，适合年代感或正剧段落。',
   },
 ];
+
+export const BUILTIN_FEMALE_VOICE_IDS = new Set(GEMINI_PREBUILT_VOICES.map((v) => v.id));
+
+export function getBuiltInVoiceMeta(id: string): GeminiPrebuiltVoiceMeta | undefined {
+  return GEMINI_PREBUILT_VOICES.find((v) => v.id === id);
+}
 
 export const EYE_CARE_THEMES: ThemeMeta[] = [
   {
@@ -188,12 +237,8 @@ export const READER_FONTS: FontMeta[] = [
   {
     id: 'ming',
     name: '书香明体',
-    preview: '維港燈火',
-    scene: '粤语随笔与繁体书卷',
+    preview: '書香歲月',
+    scene: '繁体书卷与随笔',
     family: '"Noto Serif TC", "Songti TC", "PMingLiU", serif',
   },
 ];
-
-export function getVoiceById(id: string): VoiceProfile {
-  return VOICE_PROFILES.find((v) => v.id === id) ?? VOICE_PROFILES[0];
-}

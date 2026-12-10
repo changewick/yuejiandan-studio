@@ -6,24 +6,31 @@ export type ReaderFontId = 'song' | 'kai' | 'hei' | 'ming';
 
 export type TtsEngineMode = 'gemini' | 'gptsovits';
 
-export type GeminiTtsModel = 'gemini-2.5-flash-preview-tts' | 'gemini-3.8-flash-tts';
-
-export type GeminiPrebuiltVoice = 'Aoede' | 'Kore' | 'Leda' | 'Zephyr';
+export type GeminiTtsModel = 'gemini-3.8-flash-tts' | 'gemini-2.5-flash-preview-tts';
 
 export type GptSovitsLang = 'zh' | 'yue' | 'en' | 'auto';
 
-export interface VoiceProfile {
+export interface GeminiPrebuiltVoiceMeta {
   id: string;
-  name: string;
-  subtitle: string;
-  dialect: Dialect;
-  locale: string;
-  defaultPrebuiltVoice: GeminiPrebuiltVoice;
-  languageHint: string;
-  stylePrompt: string;
+  label: string;
+  tag: string;
+  ageFeel: string;
+  hint: string;
   featured?: boolean;
+}
+
+export interface ExtendedVoiceItem {
+  id: string;
+  displayName: string;
+  gender: string;
+  languageCode: string;
+  regionCode: string;
+  accent: string;
+  persona: string;
+  pitch: string;
+  context: string;
   description: string;
-  sampleText: string;
+  voiceType: string;
 }
 
 export interface BookDocument {
@@ -44,8 +51,14 @@ export interface GeminiDirectConfig {
   apiKey: string;
   /** Official Gemini TTS model */
   model: GeminiTtsModel;
-  /** Prebuilt female voice name */
-  prebuiltVoice: GeminiPrebuiltVoice;
+  /** Selected Gemini prebuilt or Extended Voice Library voice ID */
+  prebuiltVoice: string;
+  /** Human-readable voice display name */
+  voiceDisplayName: string;
+  /** Editable style prompt passed to speech_metadata.style on Gemini 3.8 TTS */
+  stylePrompt: string;
+  /** User-favorited voice IDs */
+  favoriteVoices: string[];
 }
 
 export interface CustomLocalTtsConfig {
@@ -68,7 +81,6 @@ export interface ReaderSettings {
   lineHeight: number; // 1.6 - 2.2
   autoScroll: boolean;
   ttsMode: TtsEngineMode;
-  voiceId: string;
   playbackRate: number; // 0.75 - 1.5
   pitchOffset: number; // -6 to +6
   /** Screenplay mode: interprets parenthetical cues like （轻叹）（低声）（停顿） as emotion & pauses */
