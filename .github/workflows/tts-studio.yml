@@ -111,6 +111,7 @@ jobs:
           ISSUE_NUM: ${{ github.event.issue.number }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -o pipefail
           if [ "$EVENT_NAME" = "issues" ]; then
             printf '%s\n' "$ISSUE_BODY" > /tmp/issue_payload.txt
             python builder/scripts/tts_studio_builder.py \
@@ -120,7 +121,7 @@ jobs:
               --site-dir site \
               --issue-file /tmp/issue_payload.txt \
               --issue-number "$ISSUE_NUM" \
-              --summary-out /tmp/tts_summary.md
+              --summary-out /tmp/tts_summary.md 2>&1 | tee /tmp/tts_run.log
           else
             python builder/scripts/tts_studio_builder.py \
               --mode init_all \
@@ -128,8 +129,16 @@ jobs:
               --ref-dir builder/assets/ref_voices \
               --data-json builder/data/ep01_girls_night.json \
               --site-dir site \
-              --summary-out /tmp/tts_summary.md
+              --summary-out /tmp/tts_summary.md 2>&1 | tee /tmp/tts_run.log
           fi
+
+      - name: Report failure log to debug issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BODY="\`\`\`\n$(tail -n 60 /tmp/tts_run.log)\n\`\`\`"
+          gh issue create -R "${{ github.repository }}" --title "[TTS-DEBUG] Run failed" --body "$(printf '%b' "$BODY")" || true
 
       - name: Commit synthesized audio & metadata back to gh-pages
         if: github.event_name != 'push' && (github.event_name == 'issues' || inputs.mode != 'deploy_only')
