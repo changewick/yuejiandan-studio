@@ -8,8 +8,7 @@ import type {
 export const DEFAULT_GEMINI_STYLE_PROMPT =
   '年轻温柔、自然松弛的现代中文女声，语速适中，避免播音腔';
 
-export const DEFAULT_AUDITION_TEXT =
-  '你好呀，忙完这一阵，不妨把灯调暗一点，放松下来听我慢慢把这段故事念给你听。';
+export const DEFAULT_AUDITION_TEXT = '你好呀，今晚我来陪你慢慢听。';
 
 export const STYLE_PRESET_CHIPS: Array<{label: string; prompt: string}> = [
   {
@@ -38,20 +37,24 @@ export interface GeminiModelMeta {
 
 export const GEMINI_TTS_MODELS: GeminiModelMeta[] = [
   {
-    id: 'gemini-3.8-flash-tts',
-    label: 'gemini-3.8-flash-tts',
-    hint: '旗舰自然度 · 支持 speech_metadata.style（推荐）',
+    id: 'gemini-3.8-flash-lite-tts',
+    label: 'gemini-3.8-flash-lite-tts',
+    hint: '极速低延迟 · 试听/长文最流畅（推荐）',
   },
   {
-    label: 'gemini-2.5-flash-preview-tts',
+    id: 'gemini-3.8-flash-tts',
+    label: 'gemini-3.8-flash-tts',
+    hint: '旗舰高表现力 · 细腻情感演技',
+  },
+  {
     id: 'gemini-2.5-flash-preview-tts',
-    hint: '经典免费层稳定版（3.8 不可用时自动兼容）',
+    label: 'gemini-2.5-flash-preview-tts',
+    hint: '经典稳定版 · 免费层高兼容',
   },
 ];
 
 /**
  * Built-in female prebuilt voices, ordered to prioritize younger, natural, non-announcer voices.
- * Cantonese default items have been intentionally removed.
  */
 export const GEMINI_PREBUILT_VOICES: GeminiPrebuiltVoiceMeta[] = [
   {
@@ -218,27 +221,27 @@ export const READER_FONTS: FontMeta[] = [
     name: '典雅宋体',
     preview: '春风十里',
     scene: '散文与长篇名著',
-    family: '"Noto Serif SC", "Songti SC", "STSong", "SimSun", serif',
+    family: '"Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", serif',
   },
   {
     id: 'kai',
     name: '温润楷体',
     preview: '月落清泉',
     scene: '诗词与睡前手记',
-    family: '"LXGW WenKai TC", "Kaiti SC", "STKaiti", "KaiTi", serif',
+    family: '"Kaiti SC", "STKaiti", "KaiTi", "DFKai-SB", serif',
   },
   {
     id: 'hei',
-    name: '纯净黑体',
+    name: '清晰黑体',
     preview: '清朗明晰',
-    scene: '现代文章与资讯',
-    family: '"Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
+    scene: '现代文章与极速浏览',
+    family: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
   },
   {
     id: 'ming',
-    name: '书香明体',
+    name: '传统明体',
     preview: '書香歲月',
     scene: '繁体书卷与随笔',
-    family: '"Noto Serif TC", "Songti TC", "PMingLiU", serif',
+    family: '"Songti TC", "LiSong Pro", "PMingLiU", "Noto Serif CJK TC", serif',
   },
 ];

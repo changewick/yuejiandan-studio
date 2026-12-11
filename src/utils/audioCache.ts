@@ -1,11 +1,18 @@
 const DB_NAME = 'qingyun-audio-cache';
 const STORE_NAME = 'clips';
-const DB_VERSION = 1;
+const META_STORE = 'clip_meta';
+const DB_VERSION = 2;
 const MAX_CACHE_ENTRIES = 120;
 
 interface CachedAudioEntry {
   key: string;
   blob: Blob;
+  updatedAt: number;
+}
+
+interface CachedAudioMeta {
+  key: string;
+  size: number;
   updatedAt: number;
 }
 
@@ -23,6 +30,10 @@ function openDb(): Promise<IDBDatabase> {
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           const store = db.createObjectStore(STORE_NAME, {keyPath: 'key'});
           store.createIndex('updatedAt', 'updatedAt', {unique: false});
+        }
+        if (!db.objectStoreNames.contains(META_STORE)) {
+          const metaStore = db.createObjectStore(META_STORE, {keyPath: 'key'});
+          metaStore.createIndex('updatedAt', 'updatedAt', {unique: false});
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -78,27 +89,40 @@ export async function getCachedAudio(key: string): Promise<Blob | null> {
 export async function putCachedAudio(key: string, blob: Blob): Promise<void> {
   try {
     const db = await openDb();
+    const now = Date.now();
+
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put({key, blob, updatedAt: Date.now()} satisfies CachedAudioEntry);
+      const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite');
+      tx.objectStore(STORE_NAME).put({
+        key,
+        blob,
+        updatedAt: now,
+      } satisfies CachedAudioEntry);
+      tx.objectStore(META_STORE).put({
+        key,
+        size: blob.size,
+        updatedAt: now,
+      } satisfies CachedAudioMeta);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
 
     // Evict oldest clips if cache exceeds MAX_CACHE_ENTRIES
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    const countReq = store.count();
+    const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite');
+    const clipStore = tx.objectStore(STORE_NAME);
+    const metaStore = tx.objectStore(META_STORE);
+    const countReq = clipStore.count();
     countReq.onsuccess = () => {
       const excess = countReq.result - MAX_CACHE_ENTRIES;
       if (excess > 0) {
-        const index = store.index('updatedAt');
+        const index = clipStore.index('updatedAt');
         let deleted = 0;
         index.openCursor().onsuccess = (ev) => {
-          const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+          const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null> | null)?.result ?? null;
           if (cursor && deleted < excess) {
+            const doomedKey = cursor.primaryKey;
             cursor.delete();
+            metaStore.delete(doomedKey);
             deleted++;
             cursor.continue();
           }
@@ -110,20 +134,34 @@ export async function putCachedAudio(key: string, blob: Blob): Promise<void> {
   }
 }
 
+/**
+ * Reads lightweight metadata store (no WAV Blob allocation in JS heap)
+ * so opening Settings never stalls iPhone Safari.
+ */
 export async function getAudioCacheStats(): Promise<{count: number; bytes: number}> {
   try {
     const db = await openDb();
-    return await new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const rows = (req.result as CachedAudioEntry[]) ?? [];
-        const bytes = rows.reduce((sum, r) => sum + (r.blob?.size ?? 0), 0);
-        resolve({count: rows.length, bytes});
-      };
-      req.onerror = () => resolve({count: 0, bytes: 0});
+    const metaRows = await new Promise<CachedAudioMeta[]>((resolve) => {
+      const tx = db.transaction(META_STORE, 'readonly');
+      const req = tx.objectStore(META_STORE).getAll();
+      req.onsuccess = () => resolve((req.result as CachedAudioMeta[]) ?? []);
+      req.onerror = () => resolve([]);
     });
+
+    if (metaRows.length > 0) {
+      const bytes = metaRows.reduce((sum, r) => sum + (r.size ?? 0), 0);
+      return {count: metaRows.length, bytes};
+    }
+
+    // Fallback for legacy v1 entries created before clip_meta existed: use count() cheaply
+    const legacyCount = await new Promise<number>((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).count();
+      req.onsuccess = () => resolve(req.result ?? 0);
+      req.onerror = () => resolve(0);
+    });
+
+    return {count: legacyCount, bytes: 0};
   } catch {
     return {count: 0, bytes: 0};
   }
@@ -133,8 +171,9 @@ export async function clearAudioCache(): Promise<void> {
   try {
     const db = await openDb();
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite');
       tx.objectStore(STORE_NAME).clear();
+      tx.objectStore(META_STORE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });

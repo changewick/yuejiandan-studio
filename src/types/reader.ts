@@ -6,7 +6,10 @@ export type ReaderFontId = 'song' | 'kai' | 'hei' | 'ming';
 
 export type TtsEngineMode = 'gemini' | 'gptsovits';
 
-export type GeminiTtsModel = 'gemini-3.8-flash-tts' | 'gemini-2.5-flash-preview-tts';
+export type GeminiTtsModel =
+  | 'gemini-3.8-flash-lite-tts'
+  | 'gemini-3.8-flash-tts'
+  | 'gemini-2.5-flash-preview-tts';
 
 export type GptSovitsLang = 'zh' | 'yue' | 'en' | 'auto';
 
