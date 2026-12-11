@@ -3,6 +3,7 @@ import {DEFAULT_GEMINI_STYLE_PROMPT, GEMINI_PREBUILT_VOICES} from '../data/voice
 import {
   base64AudioToWavBlob,
   fetchGeminiVoiceLibrary,
+  isAbortError,
   isChineseMandarinVoice,
   synthesizeGeminiDirect,
 } from './ttsClient';
@@ -120,20 +121,22 @@ describe('fetchGeminiVoiceLibrary', () => {
     }) as typeof fetch;
 
     const voices = await fetchGeminiVoiceLibrary('AIzaTestKey123');
-    expect(requestedUrls.some((u) => u.startsWith('https://generativelanguage.googleapis.com/v1beta/voices'))).toBe(
-      true,
-    );
+    expect(
+      requestedUrls.some((u) => u.startsWith('https://generativelanguage.googleapis.com/v1beta/voices')),
+    ).toBe(true);
     expect(voices.map((v) => v.id)).toEqual(['zh-warm-1', 'Callirrhoe']);
     expect(voices[0].languageCode).toBe('zh-CN');
   });
 });
 
 describe('synthesizeGeminiDirect', () => {
-  it('passes editable stylePrompt to speech_metadata.style for gemini-3.8-flash-tts', async () => {
+  it('passes editable stylePrompt to speech_metadata.style for gemini-3.8-flash-lite-tts', async () => {
     let capturedBody: Record<string, unknown> | null = null;
+    let capturedUrl = '';
     const fakePcm = btoa(String.fromCharCode(0x00, 0x01, 0x02, 0x03));
 
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = typeof input === 'string' ? input : input.toString();
       capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       return new Response(
         JSON.stringify({
@@ -162,7 +165,7 @@ describe('synthesizeGeminiDirect', () => {
       scriptMode: false,
       geminiDirect: {
         apiKey: 'AIzaTestKey123',
-        model: 'gemini-3.8-flash-tts',
+        model: 'gemini-3.8-flash-lite-tts',
         prebuiltVoice: 'Leda',
         voiceDisplayName: 'Leda',
         stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
@@ -171,9 +174,107 @@ describe('synthesizeGeminiDirect', () => {
     });
 
     expect(blob.type).toBe('audio/wav');
+    expect(capturedUrl).toContain('gemini-3.8-flash-lite-tts:generateContent');
     expect(capturedBody).not.toBeNull();
     const parts = (capturedBody!.contents as Array<{parts: Array<Record<string, unknown>>}>)[0].parts;
     expect(parts[0].text).toBe('今晚的风很轻。');
     expect((parts[0].speech_metadata as {style: string}).style).toBe(DEFAULT_GEMINI_STYLE_PROMPT);
+  });
+
+  it('aborts cleanly and throws AbortError when AbortSignal is canceled', async () => {
+    const controller = new AbortController();
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    }) as typeof fetch;
+
+    const promise = synthesizeGeminiDirect({
+      text: '测试中断试听。',
+      pitchOffset: 0,
+      scriptMode: false,
+      signal: controller.signal,
+      geminiDirect: {
+        apiKey: 'AIzaTestKey123',
+        model: 'gemini-3.8-flash-lite-tts',
+        prebuiltVoice: 'Leda',
+        voiceDisplayName: 'Leda',
+        stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+        favoriteVoices: [],
+      },
+    });
+
+    controller.abort();
+    let caught: unknown = null;
+    try {
+      await promise;
+    } catch (e) {
+      caught = e;
+    }
+    expect(isAbortError(caught)).toBe(true);
+  });
+
+  it('falls back sequentially from 3.8-lite -> 3.8 -> 2.5 when 404 occurs', async () => {
+    const calledModels: string[] = [];
+    const fakePcm = btoa(String.fromCharCode(0x00, 0x01, 0x02, 0x03));
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const match = url.match(/models\/([^:]+):generateContent/);
+      const model = match?.[1] ?? '';
+      calledModels.push(model);
+
+      if (model !== 'gemini-2.5-flash-preview-tts') {
+        return new Response(JSON.stringify({error: {code: 404, message: 'Not found'}}), {
+          status: 404,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      data: fakePcm,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    const blob = await synthesizeGeminiDirect({
+      text: '自动回退测试。',
+      pitchOffset: 0,
+      scriptMode: false,
+      geminiDirect: {
+        apiKey: 'AIzaTestKey123',
+        model: 'gemini-3.8-flash-lite-tts',
+        prebuiltVoice: 'Leda',
+        voiceDisplayName: 'Leda',
+        stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+        favoriteVoices: [],
+      },
+    });
+
+    expect(blob.size).toBe(48);
+    expect(calledModels).toEqual([
+      'gemini-3.8-flash-lite-tts',
+      'gemini-3.8-flash-tts',
+      'gemini-2.5-flash-preview-tts',
+    ]);
   });
 });

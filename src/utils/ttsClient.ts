@@ -343,6 +343,18 @@ export async function fetchGeminiVoiceLibrary(apiKeyInput: string): Promise<Exte
 // TTS Synthesis (Gemini Direct + GPT-SoVITS)
 // ============================================================================
 
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as {name?: string}).name;
+  return name === 'AbortError';
+}
+
+function createAbortError(): Error {
+  const err = new Error('请求已取消');
+  err.name = 'AbortError';
+  return err;
+}
+
 interface GeminiRestResponse {
   candidates?: Array<{
     content?: {
@@ -378,6 +390,16 @@ function buildVoiceConfig(voiceNameOrId: string, useDirectVoiceField = false) {
   };
 }
 
+function getModelFallbackChain(primary: GeminiTtsModel): GeminiTtsModel[] {
+  if (primary === 'gemini-3.8-flash-lite-tts') {
+    return ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'];
+  }
+  if (primary === 'gemini-3.8-flash-tts') {
+    return ['gemini-2.5-flash-preview-tts'];
+  }
+  return ['gemini-3.8-flash-lite-tts'];
+}
+
 async function requestGeminiModel(params: {
   apiKey: string;
   model: GeminiTtsModel;
@@ -385,11 +407,19 @@ async function requestGeminiModel(params: {
   spokenText: string;
   style: string;
   useDirectVoiceField?: boolean;
+  signal?: AbortSignal;
 }): Promise<Blob> {
+  if (params.signal?.aborted) {
+    throw createAbortError();
+  }
+
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
 
   let partPayload: Record<string, unknown>;
-  if (params.model === 'gemini-3.8-flash-tts') {
+  if (
+    params.model === 'gemini-3.8-flash-tts' ||
+    params.model === 'gemini-3.8-flash-lite-tts'
+  ) {
     partPayload = {
       text: params.spokenText,
       speech_metadata: {
@@ -427,8 +457,12 @@ async function requestGeminiModel(params: {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
+      signal: params.signal,
     });
-  } catch {
+  } catch (err) {
+    if (params.signal?.aborted || isAbortError(err)) {
+      throw createAbortError();
+    }
     throw new Error('无法连接 Google Gemini 接口，请检查当前网络环境后重试。');
   }
 
@@ -459,10 +493,15 @@ export async function synthesizeGeminiDirect(params: {
   pitchOffset: number;
   scriptMode: boolean;
   geminiDirect: GeminiDirectConfig;
+  signal?: AbortSignal;
 }): Promise<Blob> {
+  if (params.signal?.aborted) {
+    throw createAbortError();
+  }
+
   const apiKey = params.geminiDirect.apiKey.trim();
   if (!apiKey) {
-    throw new Error('请先点击左下角「语音设置」，填入你的 Gemini API Key（AIza...）后再朗读。');
+    throw new Error('请先前往「设置 → 引擎与 Key」填入你的 Gemini API Key（AIza...）后再朗读。');
   }
 
   let finalText = params.text.trim();
@@ -495,10 +534,7 @@ export async function synthesizeGeminiDirect(params: {
 
   const style = styleParts.join('；');
   const primaryModel = params.geminiDirect.model;
-  const fallbackModel: GeminiTtsModel =
-    primaryModel === 'gemini-3.8-flash-tts'
-      ? 'gemini-2.5-flash-preview-tts'
-      : 'gemini-3.8-flash-tts';
+  const fallbackChain = getModelFallbackChain(primaryModel);
 
   try {
     return await requestGeminiModel({
@@ -507,15 +543,21 @@ export async function synthesizeGeminiDirect(params: {
       prebuiltVoice: params.geminiDirect.prebuiltVoice,
       spokenText: finalText,
       style,
+      signal: params.signal,
     });
   } catch (err) {
+    if (params.signal?.aborted || isAbortError(err)) {
+      throw createAbortError();
+    }
+
+    let lastErr: unknown = err;
     const status = (err as {httpStatus?: number})?.httpStatus;
     const rawMsg = err instanceof Error ? err.message : String(err);
 
     // If Extended Voice Library ID requires voiceConfig.voice instead of prebuiltVoiceConfig
     if (
       status === 400 &&
-      primaryModel === 'gemini-3.8-flash-tts' &&
+      (primaryModel === 'gemini-3.8-flash-tts' || primaryModel === 'gemini-3.8-flash-lite-tts') &&
       /voice|prebuilt/i.test(rawMsg)
     ) {
       try {
@@ -526,35 +568,51 @@ export async function synthesizeGeminiDirect(params: {
           spokenText: finalText,
           style,
           useDirectVoiceField: true,
+          signal: params.signal,
         });
-      } catch {
-        // continue to model fallback
+      } catch (retryErr) {
+        if (params.signal?.aborted || isAbortError(retryErr)) {
+          throw createAbortError();
+        }
+        lastErr = retryErr;
       }
     }
 
-    // If selected model is not enabled on user's key (404 / 400), automatically try fallback model once
+    // If selected model is not enabled on user's key (404 / 400), try fallback chain sequentially
     if (status === 404 || status === 400) {
-      try {
-        return await requestGeminiModel({
-          apiKey,
-          model: fallbackModel,
-          prebuiltVoice: params.geminiDirect.prebuiltVoice,
-          spokenText: finalText,
-          style,
-        });
-      } catch (fallbackErr) {
-        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : rawMsg;
-        throw new Error(`Gemini TTS 合成失败：${fbMsg}`);
+      for (const fallbackModel of fallbackChain) {
+        try {
+          return await requestGeminiModel({
+            apiKey,
+            model: fallbackModel,
+            prebuiltVoice: params.geminiDirect.prebuiltVoice,
+            spokenText: finalText,
+            style,
+            signal: params.signal,
+          });
+        } catch (fallbackErr) {
+          if (params.signal?.aborted || isAbortError(fallbackErr)) {
+            throw createAbortError();
+          }
+          lastErr = fallbackErr;
+          const fbStatus = (fallbackErr as {httpStatus?: number})?.httpStatus;
+          if (fbStatus !== 404 && fbStatus !== 400) {
+            break;
+          }
+        }
       }
     }
 
-    if (status === 401 || status === 403 || /api key|permission|invalid/i.test(rawMsg)) {
-      throw new Error('Gemini API Key 无效或无权限，请在「语音设置」中核对 Key（需以 AIza 开头）。');
+    const finalStatus = (lastErr as {httpStatus?: number})?.httpStatus ?? status;
+    const finalMsg = lastErr instanceof Error ? lastErr.message : rawMsg;
+
+    if (finalStatus === 401 || finalStatus === 403 || /api key|permission|invalid/i.test(finalMsg)) {
+      throw new Error('Gemini API Key 无效或无权限，请在「设置 → 引擎与 Key」中核对 Key（需以 AIza 开头）。');
     }
-    if (status === 429 || /quota|rate limit|resource_exhausted/i.test(rawMsg)) {
+    if (finalStatus === 429 || /quota|rate limit|resource_exhausted/i.test(finalMsg)) {
       throw new Error('Gemini 免费额度触发频率限制，请稍等几秒后点击重试。');
     }
-    throw new Error(`Gemini TTS 合成失败：${rawMsg}`);
+    throw new Error(`Gemini TTS 合成失败：${finalMsg}`);
   }
 }
 
@@ -566,10 +624,15 @@ export async function synthesizeGptSovits(params: {
   text: string;
   scriptMode: boolean;
   config: CustomLocalTtsConfig;
+  signal?: AbortSignal;
 }): Promise<Blob> {
+  if (params.signal?.aborted) {
+    throw createAbortError();
+  }
+
   const endpointUrl = params.config.endpointUrl.trim();
   if (!endpointUrl) {
-    throw new Error('请先在「语音设置 → 本地 GPT-SoVITS」中填写你的 /tts 接口地址。');
+    throw new Error('请先在「设置 → 引擎与 Key → 本地 GPT-SoVITS」中填写你的 /tts 接口地址。');
   }
 
   let cleanText = params.text.trim();
@@ -603,8 +666,12 @@ export async function synthesizeGptSovits(params: {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
+      signal: params.signal,
     });
-  } catch {
+  } catch (err) {
+    if (params.signal?.aborted || isAbortError(err)) {
+      throw createAbortError();
+    }
     throw new Error(
       '无法连接本地 GPT-SoVITS 接口：请确认电脑服务已启动、使用 HTTPS（如 Tailscale Serve）且已开启 CORS 跨域。',
     );

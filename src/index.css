@@ -2,7 +2,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ==========================================================================
-   清韵听书 — 四重护眼语义色彩与排版 Token 系统
+   清韵听书 — 四重护眼语义色彩与零阻塞原生排版 Token 系统
    ========================================================================== */
 
 :root,
@@ -10,7 +10,7 @@
   --bg-canvas: #FAF8F3;
   --bg-surface: #F2EFE7;
   --bg-elevated: #FFFFFF;
-  --bg-glass: rgba(250, 248, 243, 0.88);
+  --bg-glass: rgba(250, 248, 243, 0.96);
   --bg-highlight: rgba(140, 74, 50, 0.09);
   --bg-highlight-ring: rgba(140, 74, 50, 0.24);
   --border-subtle: rgba(31, 29, 26, 0.08);
@@ -30,7 +30,7 @@
   --bg-canvas: #F3EBD8;
   --bg-surface: #E9DEC6;
   --bg-elevated: #F8F2E4;
-  --bg-glass: rgba(243, 235, 216, 0.9);
+  --bg-glass: rgba(243, 235, 216, 0.96);
   --bg-highlight: rgba(124, 83, 41, 0.11);
   --bg-highlight-ring: rgba(124, 83, 41, 0.28);
   --border-subtle: rgba(58, 46, 33, 0.1);
@@ -50,7 +50,7 @@
   --bg-canvas: #EBF2EC;
   --bg-surface: #DFEAE1;
   --bg-elevated: #F4F9F5;
-  --bg-glass: rgba(235, 242, 236, 0.9);
+  --bg-glass: rgba(235, 242, 236, 0.96);
   --bg-highlight: rgba(47, 102, 78, 0.1);
   --bg-highlight-ring: rgba(47, 102, 78, 0.26);
   --border-subtle: rgba(30, 45, 36, 0.09);
@@ -70,7 +70,7 @@
   --bg-canvas: #121417;
   --bg-surface: #1B1F24;
   --bg-elevated: #232830;
-  --bg-glass: rgba(18, 20, 23, 0.9);
+  --bg-glass: rgba(18, 20, 23, 0.96);
   --bg-highlight: rgba(199, 138, 104, 0.14);
   --bg-highlight-ring: rgba(199, 138, 104, 0.34);
   --border-subtle: rgba(217, 214, 206, 0.09);
@@ -83,15 +83,14 @@
   --accent-soft: rgba(199, 138, 104, 0.16);
   --accent-fg: #121417;
   --shadow-soft: 0 12px 36px rgba(0, 0, 0, 0.38);
-  /* 夜间模式光学字距补偿，防止暗底亮字显得纤细粘连 */
   --reading-tracking: 0.035em;
 }
 
 :root {
-  --reader-font-family: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  --reader-font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", serif;
   --reader-font-size: 19px;
   --reader-line-height: 1.9;
-  --ui-font-family: "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+  --ui-font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
 }
 
 html,
@@ -102,8 +101,6 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overscroll-behavior-y: none;
-  transition: background-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
-              color 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* iOS safe-area helpers */
@@ -114,14 +111,18 @@ body {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-/* Reader typography canvas */
+/* Reader typography canvas (no text-wrap: pretty to avoid Safari long-text layout stalls) */
 .reader-prose {
   font-family: var(--reader-font-family);
   font-size: var(--reader-font-size);
   line-height: var(--reader-line-height);
   letter-spacing: var(--reading-tracking);
-  text-wrap: pretty;
   word-break: break-word;
+}
+
+.reader-paragraph-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 /* Subtle custom range slider matching active eye-care theme */
@@ -144,11 +145,6 @@ input[type="range"].reader-slider::-webkit-slider-thumb {
   border: 2.5px solid var(--bg-elevated);
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
   cursor: pointer;
-  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-input[type="range"].reader-slider::-webkit-slider-thumb:active {
-  transform: scale(1.12);
 }
 
 /* Subtle audio waveform bars when actively playing */
@@ -170,9 +166,5 @@ input[type="range"].reader-slider::-webkit-slider-thumb:active {
   .voice-bar {
     animation: none;
     transform: scaleY(0.7);
-  }
-  html,
-  body {
-    transition: none;
   }
 }

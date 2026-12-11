@@ -6,22 +6,57 @@ const CANTONESE_MARKERS = /[嘅喺咗佢係唔冇啲咁嗰嚟睇講攞畀咪啩�
  * Automatically detect whether a Chinese passage is written in Cantonese or Mandarin.
  */
 export function detectDialect(text: string): Dialect {
-  const matches = text.match(CANTONESE_MARKERS);
+  const sample = text.length > 2000 ? text.slice(0, 2000) : text;
+  const matches = sample.match(CANTONESE_MARKERS);
   if (matches && matches.length >= 2) {
     return 'cantonese';
   }
   return 'mandarin';
 }
 
+function splitLongSentenceAtCommas(sentence: string, maxLen: number): string[] {
+  const clauses = sentence.match(/[^，,、：:]+[，,、：:]?/g) ?? [sentence];
+  const out: string[] = [];
+  let buf = '';
+
+  for (const clause of clauses) {
+    const trimmed = clause.trim();
+    if (!trimmed) continue;
+
+    if (buf.length + trimmed.length <= maxLen) {
+      buf += trimmed;
+      continue;
+    }
+
+    if (buf) {
+      out.push(buf);
+      buf = '';
+    }
+
+    if (trimmed.length > maxLen) {
+      for (let i = 0; i < trimmed.length; i += maxLen) {
+        out.push(trimmed.slice(i, i + maxLen));
+      }
+    } else {
+      buf = trimmed;
+    }
+  }
+
+  if (buf) {
+    out.push(buf);
+  }
+  return out;
+}
+
 /**
- * Splits pasted text or imported TXT / Markdown into comfortable listening paragraphs.
- * Keeps paragraphs around 80-260 characters so TTS starts quickly and highlighting feels natural.
+ * Splits pasted text or imported TXT / Markdown into fast-loading listening paragraphs.
+ * Keeps paragraphs around 100-160 characters so first-sentence TTS latency stays snappy on mobile
+ * even for 5,000+ character articles.
  */
 export function splitIntoParagraphs(rawText: string): string[] {
   const cleaned = rawText
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    // Strip basic markdown decorators without losing text content
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/\*\*(.*?)\*\*/g, '$1')
     .replace(/__(.*?)__/g, '$1')
@@ -36,7 +71,7 @@ export function splitIntoParagraphs(rawText: string): string[] {
     .filter((line) => line.length > 0);
 
   const paragraphs: string[] = [];
-  const MAX_LEN = 260;
+  const MAX_LEN = 150;
 
   for (const block of rawBlocks) {
     if (block.length <= MAX_LEN) {
@@ -44,7 +79,7 @@ export function splitIntoParagraphs(rawText: string): string[] {
       continue;
     }
 
-    // Split long block at natural Chinese/English sentence boundaries
+    // Split long block at natural sentence boundaries first
     const sentences = block.match(/[^。！？!?；;]+[。！？!?；;]?/g) ?? [block];
     let buffer = '';
 
@@ -57,13 +92,13 @@ export function splitIntoParagraphs(rawText: string): string[] {
       } else {
         if (buffer) {
           paragraphs.push(buffer);
+          buffer = '';
         }
         if (s.length > MAX_LEN) {
-          // Hard split on commas or length if a single sentence is huge
-          for (let i = 0; i < s.length; i += MAX_LEN) {
-            paragraphs.push(s.slice(i, i + MAX_LEN));
+          const subParts = splitLongSentenceAtCommas(s, MAX_LEN);
+          for (const part of subParts) {
+            paragraphs.push(part);
           }
-          buffer = '';
         } else {
           buffer = s;
         }

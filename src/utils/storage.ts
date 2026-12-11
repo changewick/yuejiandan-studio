@@ -8,9 +8,12 @@ import type {BookDocument, ExtendedVoiceItem, ReaderSettings} from '../types/rea
 
 const BOOKS_KEY = 'qingyun_books_v1';
 const ACTIVE_BOOK_KEY = 'qingyun_active_book_v1';
-const SETTINGS_KEY = 'qingyun_settings_v4';
-const LEGACY_SETTINGS_KEYS = ['qingyun_settings_v3', 'qingyun_settings_v2'];
+const PROGRESS_KEY = 'qingyun_progress_v1';
+const SETTINGS_KEY = 'qingyun_settings_v5';
+const LEGACY_SETTINGS_KEYS = ['qingyun_settings_v4', 'qingyun_settings_v3', 'qingyun_settings_v2'];
 const EXTENDED_VOICES_KEY = 'qingyun_extended_voices_v1';
+
+const REMOVED_BUILTIN_IDS = new Set(['builtin-victoria-harbour', 'builtin-tongsui-night']);
 
 export const DEFAULT_SETTINGS: ReaderSettings = {
   theme: 'paper',
@@ -24,7 +27,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   scriptMode: true,
   geminiDirect: {
     apiKey: '',
-    model: 'gemini-3.8-flash-tts',
+    model: 'gemini-3.8-flash-lite-tts',
     prebuiltVoice: 'Leda',
     voiceDisplayName: 'Leda',
     stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
@@ -39,22 +42,55 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   },
 };
 
+export function loadProgressMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(PROGRESS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveProgressMap(map: Record<string, number>): void {
+  try {
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function loadBooks(): BookDocument[] {
+  const progressMap = loadProgressMap();
+  const applyProgress = (list: BookDocument[]): BookDocument[] =>
+    list.map((b) => {
+      const p = progressMap[b.id];
+      if (typeof p === 'number' && Number.isFinite(p)) {
+        const clamped = Math.min(Math.max(0, p), Math.max(0, b.paragraphs.length - 1));
+        return {...b, lastParagraphIndex: clamped};
+      }
+      return b;
+    });
+
   try {
     const raw = localStorage.getItem(BOOKS_KEY);
-    if (!raw) return SAMPLE_BOOKS;
+    if (!raw) return applyProgress(SAMPLE_BOOKS);
     const parsed = JSON.parse(raw) as BookDocument[];
     if (!Array.isArray(parsed) || parsed.length === 0) {
-      return SAMPLE_BOOKS;
+      return applyProgress(SAMPLE_BOOKS);
     }
-    const hasScriptDemo = parsed.some((b) => b.id === 'builtin-midnight-script');
+
+    // Drop legacy removed Cantonese built-in samples while preserving all user books
+    const filtered = parsed.filter((b) => !REMOVED_BUILTIN_IDS.has(b.id));
+    const hasScriptDemo = filtered.some((b) => b.id === 'builtin-midnight-script');
     if (!hasScriptDemo) {
       const demo = SAMPLE_BOOKS.find((b) => b.id === 'builtin-midnight-script');
-      if (demo) return [demo, ...parsed];
+      if (demo) filtered.unshift(demo);
     }
-    return parsed;
+    return applyProgress(filtered.length > 0 ? filtered : SAMPLE_BOOKS);
   } catch {
-    return SAMPLE_BOOKS;
+    return applyProgress(SAMPLE_BOOKS);
   }
 }
 
@@ -89,27 +125,34 @@ export function saveActiveBookId(id: string): void {
 export function loadSettings(): ReaderSettings {
   try {
     let raw = localStorage.getItem(SETTINGS_KEY);
+    let fromLegacy = false;
     if (!raw) {
       for (const legacyKey of LEGACY_SETTINGS_KEYS) {
         const legacyRaw = localStorage.getItem(legacyKey);
         if (legacyRaw) {
           raw = legacyRaw;
+          fromLegacy = true;
           break;
         }
       }
     }
     if (!raw) return DEFAULT_SETTINGS;
 
-    const parsed = JSON.parse(raw) as Partial<ReaderSettings> & {voiceId?: string};
+    const parsed = JSON.parse(raw) as Partial<ReaderSettings>;
 
     const validMode =
       parsed.ttsMode === 'gemini' || parsed.ttsMode === 'gptsovits'
         ? parsed.ttsMode
         : DEFAULT_SETTINGS.ttsMode;
 
-    const validGeminiModel = GEMINI_TTS_MODELS.some((m) => m.id === parsed.geminiDirect?.model)
-      ? parsed.geminiDirect!.model
-      : DEFAULT_SETTINGS.geminiDirect.model;
+    // Upgrade legacy default to fast lite model on first migration while keeping explicit choices on v5+
+    const parsedModel = parsed.geminiDirect?.model;
+    const validGeminiModel =
+      !fromLegacy && GEMINI_TTS_MODELS.some((m) => m.id === parsedModel)
+        ? parsedModel!
+        : parsedModel === 'gemini-2.5-flash-preview-tts'
+          ? 'gemini-2.5-flash-preview-tts'
+          : DEFAULT_SETTINGS.geminiDirect.model;
 
     const savedPrebuiltVoice = parsed.geminiDirect?.prebuiltVoice?.trim();
     const resolvedPrebuiltVoice = savedPrebuiltVoice || DEFAULT_SETTINGS.geminiDirect.prebuiltVoice;

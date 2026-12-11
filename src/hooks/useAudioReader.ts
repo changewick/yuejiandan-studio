@@ -7,12 +7,17 @@ import {
   putCachedAudio,
 } from '../utils/audioCache';
 import {parseScreenplayParagraph} from '../utils/scriptParser';
-import {synthesizeGeminiDirect, synthesizeGptSovits} from '../utils/ttsClient';
+import {
+  isAbortError,
+  synthesizeGeminiDirect,
+  synthesizeGptSovits,
+} from '../utils/ttsClient';
 
 export type PlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused';
 
 interface UseAudioReaderOptions {
   book: BookDocument;
+  initialParagraphIndex: number;
   settings: ReaderSettings;
   onParagraphChange: (index: number) => void;
 }
@@ -23,9 +28,52 @@ const SILENT_WAV_DATA_URI =
 
 const MEMORY_CACHE_LIMIT = 24;
 
-export function useAudioReader({book, settings, onParagraphChange}: UseAudioReaderOptions) {
+interface SynthOpts {
+  ttsMode: ReaderSettings['ttsMode'];
+  pitchOffset: number;
+  scriptMode: boolean;
+  geminiDirect: ReaderSettings['geminiDirect'];
+  customLocalTts: ReaderSettings['customLocalTts'];
+}
+
+function buildSynthCacheKey(rawText: string, opts: SynthOpts): string {
+  const usingGptSovits = opts.ttsMode === 'gptsovits';
+  const engineTag = usingGptSovits
+    ? 'gptsovits-direct'
+    : `gemini-direct:${opts.geminiDirect.model}`;
+
+  const voiceKey = usingGptSovits
+    ? [
+        opts.customLocalTts.endpointUrl.trim(),
+        opts.customLocalTts.refAudioPath.trim(),
+        opts.customLocalTts.promptText.trim(),
+        opts.customLocalTts.promptLang,
+        opts.customLocalTts.textLang,
+        `script:${opts.scriptMode ? '1' : '0'}`,
+      ].join('|')
+    : [
+        opts.geminiDirect.prebuiltVoice,
+        opts.geminiDirect.stylePrompt.trim(),
+        `script:${opts.scriptMode ? '1' : '0'}`,
+      ].join('|');
+
+  return buildAudioCacheKey({
+    engine: engineTag,
+    voiceId: voiceKey,
+    rate: 1.0,
+    pitch: usingGptSovits ? 0 : opts.pitchOffset,
+    text: rawText,
+  });
+}
+
+export function useAudioReader({
+  book,
+  initialParagraphIndex,
+  settings,
+  onParagraphChange,
+}: UseAudioReaderOptions) {
   const [status, setStatus] = useState<PlaybackStatus>('idle');
-  const [activeParagraph, setActiveParagraph] = useState<number>(book.lastParagraphIndex ?? 0);
+  const [activeParagraph, setActiveParagraph] = useState<number>(initialParagraphIndex);
   const [error, setError] = useState<string | null>(null);
   const [sleepMinutesRemaining, setSleepMinutesRemaining] = useState<number | null>(null);
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
@@ -39,7 +87,13 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
   const sleepDeadlineRef = useRef<number | null>(null);
   const prevBookIdRef = useRef<string>(book.id);
 
-  // Fast L1 in-memory blob cache + deduplicated in-flight request map for instant 2-paragraph lookahead
+  // Separate AbortControllers so voice audition switching and paragraph jumping cancel stale fetches cleanly
+  const playAbortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const prefetchCacheKeyRef = useRef<string | null>(null);
+
+  // Fast L1 in-memory blob cache + deduplicated in-flight request map
   const memoryBlobCacheRef = useRef<Map<string, Blob>>(new Map());
   const inFlightRequestsRef = useRef<Map<string, Promise<Blob>>>(new Map());
 
@@ -70,7 +124,6 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       el.src = SILENT_WAV_DATA_URI;
       el.play()
         .then(() => {
-          // Only pause if nothing else has started playing on this element yet
           if (el.src === SILENT_WAV_DATA_URI) {
             el.pause();
           }
@@ -96,9 +149,20 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     }
   }, []);
 
+  const abortAllRequests = useCallback(() => {
+    playAbortRef.current?.abort();
+    playAbortRef.current = null;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
+    prefetchCacheKeyRef.current = null;
+  }, []);
+
   const stopAllPlayback = useCallback(() => {
     playbackSessionRef.current += 1;
     clearPauseTimer();
+    abortAllRequests();
     if (audioRef.current) {
       audioRef.current.onended = null;
       audioRef.current.onerror = null;
@@ -111,20 +175,20 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     }
     setPreviewingVoiceId(null);
     setStatus('idle');
-  }, [clearPauseTimer]);
+  }, [abortAllRequests, clearPauseTimer]);
 
   // Reset active paragraph only when switching between different books manually
   useEffect(() => {
     if (prevBookIdRef.current !== book.id) {
       prevBookIdRef.current = book.id;
       const safeIdx = Math.min(
-        Math.max(0, book.lastParagraphIndex ?? 0),
+        Math.max(0, initialParagraphIndex),
         Math.max(0, book.paragraphs.length - 1),
       );
       setActiveParagraph(safeIdx);
       setError(null);
     }
-  }, [book.id, book.lastParagraphIndex, book.paragraphs.length]);
+  }, [book.id, book.paragraphs.length, initialParagraphIndex]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -150,54 +214,23 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
   }, []);
 
   // Core deduplicated audio synthesis fetcher (L1 Memory -> L2 IndexedDB -> Direct Browser Fetch)
-  // NEVER falls back to window.speechSynthesis and NEVER relies on /api/tts
   const fetchParagraphAudioBlob = useCallback(
     async (
       rawText: string,
-      opts: {
-        ttsMode: ReaderSettings['ttsMode'];
-        pitchOffset: number;
-        scriptMode: boolean;
-        geminiDirect: ReaderSettings['geminiDirect'];
-        customLocalTts: ReaderSettings['customLocalTts'];
-      },
+      opts: SynthOpts,
+      signal?: AbortSignal,
     ): Promise<Blob> => {
-      const usingGptSovits = opts.ttsMode === 'gptsovits';
-
-      const engineTag = usingGptSovits
-        ? 'gptsovits-direct'
-        : `gemini-direct:${opts.geminiDirect.model}`;
-
-      const voiceKey = usingGptSovits
-        ? [
-            opts.customLocalTts.endpointUrl.trim(),
-            opts.customLocalTts.refAudioPath.trim(),
-            opts.customLocalTts.promptText.trim(),
-            opts.customLocalTts.promptLang,
-            opts.customLocalTts.textLang,
-            `script:${opts.scriptMode ? '1' : '0'}`,
-          ].join('|')
-        : [
-            opts.geminiDirect.prebuiltVoice,
-            opts.geminiDirect.stylePrompt.trim(),
-            `script:${opts.scriptMode ? '1' : '0'}`,
-          ].join('|');
-
-      const cacheKey = buildAudioCacheKey({
-        engine: engineTag,
-        voiceId: voiceKey,
-        rate: 1.0, // Speed is applied cleanly in real time on HTMLAudioElement
-        pitch: usingGptSovits ? 0 : opts.pitchOffset,
-        text: rawText,
-      });
+      const cacheKey = buildSynthCacheKey(rawText, opts);
 
       // 1. Instant L1 Memory Cache hit (<1ms)
       const memHit = memoryBlobCacheRef.current.get(cacheKey);
       if (memHit) return memHit;
 
-      // 2. Join existing in-flight prefetch request instead of duplicating network calls
+      // 2. Join existing in-flight request when cacheKey matches
       const existingFlight = inFlightRequestsRef.current.get(cacheKey);
       if (existingFlight) return existingFlight;
+
+      const usingGptSovits = opts.ttsMode === 'gptsovits';
 
       const promise = (async () => {
         // 3. Persistent L2 IndexedDB cache hit
@@ -212,12 +245,14 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
               text: rawText,
               scriptMode: opts.scriptMode,
               config: opts.customLocalTts,
+              signal,
             })
           : await synthesizeGeminiDirect({
               text: rawText,
               pitchOffset: opts.pitchOffset,
               scriptMode: opts.scriptMode,
               geminiDirect: opts.geminiDirect,
+              signal,
             });
 
         putMemoryCache(cacheKey, blob);
@@ -235,12 +270,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     [putMemoryCache],
   );
 
-  // Concurrent 2-paragraph lookahead prefetcher (N+1 and N+2) for zero-stutter gapless playback
-  const prefetchAhead = useCallback(
-    (currentBook: BookDocument, currentIndex: number) => {
+  // Serial 1-paragraph lookahead prefetcher invoked ONLY AFTER current paragraph starts playing
+  const prefetchNext = useCallback(
+    (currentBook: BookDocument, nextIndex: number) => {
       const currentSettings = settingsRef.current;
 
-      // Avoid noisy background prefetch requests when credentials/endpoints are not yet configured
       if (currentSettings.ttsMode === 'gemini' && !currentSettings.geminiDirect.apiKey.trim()) {
         return;
       }
@@ -250,30 +284,33 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       ) {
         return;
       }
+      if (nextIndex < 0 || nextIndex >= currentBook.paragraphs.length) return;
 
-      const targets = [currentIndex + 1, currentIndex + 2].filter(
-        (idx) => idx >= 0 && idx < currentBook.paragraphs.length,
-      );
+      const text = currentBook.paragraphs[nextIndex]?.trim();
+      if (!text) return;
 
-      if (targets.length === 0) return;
+      if (currentSettings.scriptMode) {
+        const parsed = parseScreenplayParagraph(text);
+        if (parsed.pauseOnlyMs > 0) return;
+      }
 
-      void Promise.allSettled(
-        targets.map((idx) => {
-          const text = currentBook.paragraphs[idx]?.trim();
-          if (!text) return Promise.resolve();
-          if (currentSettings.scriptMode) {
-            const parsed = parseScreenplayParagraph(text);
-            if (parsed.pauseOnlyMs > 0) return Promise.resolve();
-          }
-          return fetchParagraphAudioBlob(text, {
-            ttsMode: currentSettings.ttsMode,
-            pitchOffset: currentSettings.pitchOffset,
-            scriptMode: currentSettings.scriptMode,
-            geminiDirect: currentSettings.geminiDirect,
-            customLocalTts: currentSettings.customLocalTts,
-          });
-        }),
-      );
+      const opts: SynthOpts = {
+        ttsMode: currentSettings.ttsMode,
+        pitchOffset: currentSettings.pitchOffset,
+        scriptMode: currentSettings.scriptMode,
+        geminiDirect: currentSettings.geminiDirect,
+        customLocalTts: currentSettings.customLocalTts,
+      };
+      const key = buildSynthCacheKey(text, opts);
+
+      prefetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      prefetchAbortRef.current = controller;
+      prefetchCacheKeyRef.current = key;
+
+      void fetchParagraphAudioBlob(text, opts, controller.signal).catch(() => {
+        // Ignore prefetch / abort errors quietly
+      });
     },
     [fetchParagraphAudioBlob],
   );
@@ -309,6 +346,9 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       playbackSessionRef.current += 1;
       const sessionId = playbackSessionRef.current;
       clearPauseTimer();
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      playAbortRef.current?.abort();
 
       if (audioRef.current) {
         audioRef.current.onended = null;
@@ -345,9 +385,6 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         }
       }
 
-      // Immediately start concurrent prefetch for N+1 and N+2 while loading/playing N
-      prefetchAhead(targetBook, index);
-
       // Handle pure stage-direction pause paragraphs gracefully in Screenplay Mode
       if (effectiveScriptMode) {
         const parsed = parseScreenplayParagraph(rawText);
@@ -365,17 +402,30 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         }
       }
 
+      const opts: SynthOpts = {
+        ttsMode: currentSettings.ttsMode,
+        pitchOffset: currentSettings.pitchOffset,
+        scriptMode: effectiveScriptMode,
+        geminiDirect: currentSettings.geminiDirect,
+        customLocalTts: currentSettings.customLocalTts,
+      };
+      const targetCacheKey = buildSynthCacheKey(rawText, opts);
+
+      // Abort unrelated prefetch so the requested paragraph gets full mobile bandwidth
+      if (prefetchCacheKeyRef.current && prefetchCacheKeyRef.current !== targetCacheKey) {
+        prefetchAbortRef.current?.abort();
+        prefetchAbortRef.current = null;
+        prefetchCacheKeyRef.current = null;
+      }
+
+      const controller = new AbortController();
+      playAbortRef.current = controller;
+
       unlockAudioForIOS();
       setStatus('loading');
 
       try {
-        const blob = await fetchParagraphAudioBlob(rawText, {
-          ttsMode: currentSettings.ttsMode,
-          pitchOffset: currentSettings.pitchOffset,
-          scriptMode: effectiveScriptMode,
-          geminiDirect: currentSettings.geminiDirect,
-          customLocalTts: currentSettings.customLocalTts,
-        });
+        const blob = await fetchParagraphAudioBlob(rawText, opts, controller.signal);
 
         if (playbackSessionRef.current !== sessionId) return;
 
@@ -406,7 +456,6 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
 
         await audio.play();
 
-        // Revoke old blob URL only AFTER new audio starts playing so iOS Safari never drops session
         if (prevUrl) {
           URL.revokeObjectURL(prevUrl);
         }
@@ -414,14 +463,16 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         if (playbackSessionRef.current !== sessionId) return;
         setStatus('playing');
 
-        // Keep 2-paragraph lookahead window topped up
-        prefetchAhead(targetBook, index);
+        // Start serial 1-paragraph prefetch ONLY after current audio has started playing
+        prefetchNext(targetBook, index + 1);
       } catch (err) {
-        if (playbackSessionRef.current !== sessionId) return;
+        if (playbackSessionRef.current !== sessionId || isAbortError(err)) {
+          return;
+        }
         const msg =
           err instanceof Error
             ? err.message
-            : '语音合成失败，请检查网络或「语音设置」后重试。';
+            : '语音合成失败，请检查网络或「设置 → 引擎与 Key」后重试。';
         setError(msg);
         setStatus('idle');
       }
@@ -431,7 +482,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       fetchParagraphAudioBlob,
       getAudioElement,
       onParagraphChange,
-      prefetchAhead,
+      prefetchNext,
       unlockAudioForIOS,
     ],
   );
@@ -439,6 +490,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
   const togglePlayPause = useCallback(() => {
     if (status === 'playing') {
       clearPauseTimer();
+      prefetchAbortRef.current?.abort();
       if (audioRef.current) {
         audioRef.current.pause();
       }
@@ -454,7 +506,10 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       ) {
         audioRef.current
           .play()
-          .then(() => setStatus('playing'))
+          .then(() => {
+            setStatus('playing');
+            prefetchNext(bookRef.current, activeParagraphRef.current + 1);
+          })
           .catch(() => void playParagraph(activeParagraphRef.current));
       } else {
         void playParagraph(activeParagraphRef.current);
@@ -469,7 +524,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
 
     unlockAudioForIOS();
     void playParagraph(activeParagraphRef.current);
-  }, [clearPauseTimer, playParagraph, status, stopAllPlayback, unlockAudioForIOS]);
+  }, [clearPauseTimer, playParagraph, prefetchNext, status, stopAllPlayback, unlockAudioForIOS]);
 
   const prevParagraph = useCallback(() => {
     const target = Math.max(0, activeParagraphRef.current - 1);
@@ -536,7 +591,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     return () => window.clearInterval(interval);
   }, [sleepMinutesRemaining, stopAllPlayback]);
 
-  // Audition any built-in/extended Gemini voice or GPT-SoVITS local endpoint inside the Voice Picker drawer
+  // Audition any voice with instant cancellation of any previous audition request + persistent cache
   const previewVoice = useCallback(
     async (voiceId: string) => {
       const isGptSovitsTest = voiceId === 'gptsovits-preview';
@@ -545,27 +600,37 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       setError(null);
       setPreviewingVoiceId(voiceId);
 
+      const controller = new AbortController();
+      previewAbortRef.current = controller;
+
       const sessionId = playbackSessionRef.current;
       const currentSettings = settingsRef.current;
 
       try {
         const sampleText = isGptSovitsTest
-          ? '你好，这是清韵听书本地 GPT-SoVITS 语音连接测试，听到这句话说明配置已经成功。'
+          ? '你好，这是本地语音连接测试，听到这句说明设置成功。'
           : DEFAULT_AUDITION_TEXT;
 
-        const blob = await fetchParagraphAudioBlob(sampleText, {
-          ttsMode: isGptSovitsTest ? 'gptsovits' : 'gemini',
-          pitchOffset: currentSettings.pitchOffset,
-          scriptMode: false,
-          geminiDirect: {
-            ...currentSettings.geminiDirect,
-            prebuiltVoice: isGptSovitsTest
-              ? currentSettings.geminiDirect.prebuiltVoice
-              : voiceId,
+        const blob = await fetchParagraphAudioBlob(
+          sampleText,
+          {
+            ttsMode: isGptSovitsTest ? 'gptsovits' : 'gemini',
+            pitchOffset: currentSettings.pitchOffset,
+            scriptMode: false,
+            geminiDirect: {
+              ...currentSettings.geminiDirect,
+              prebuiltVoice: isGptSovitsTest
+                ? currentSettings.geminiDirect.prebuiltVoice
+                : voiceId,
+            },
+            customLocalTts: currentSettings.customLocalTts,
           },
-          customLocalTts: currentSettings.customLocalTts,
-        });
-        if (playbackSessionRef.current !== sessionId) return;
+          controller.signal,
+        );
+
+        if (playbackSessionRef.current !== sessionId || controller.signal.aborted) {
+          return;
+        }
 
         const audio = getAudioElement();
         const prevUrl = currentObjectUrlRef.current;
@@ -581,8 +646,13 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         await audio.play();
         if (prevUrl) URL.revokeObjectURL(prevUrl);
       } catch (err) {
-        setPreviewingVoiceId(null);
-        setError(err instanceof Error ? err.message : '音色试听失败，请重试');
+        if (controller.signal.aborted || isAbortError(err)) {
+          return;
+        }
+        if (playbackSessionRef.current === sessionId) {
+          setPreviewingVoiceId(null);
+          setError(err instanceof Error ? err.message : '音色试听失败，请重试');
+        }
       }
     },
     [fetchParagraphAudioBlob, getAudioElement, stopAllPlayback, unlockAudioForIOS],
@@ -623,7 +693,9 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       a.remove();
       setTimeout(() => URL.revokeObjectURL(downloadUrl), 4000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '导出音频失败');
+      if (!isAbortError(err)) {
+        setError(err instanceof Error ? err.message : '导出音频失败');
+      }
     } finally {
       setIsExporting(false);
     }
