@@ -1081,11 +1081,6 @@ export function startPcServer(options = {}) {
             kokoroVoice,
             cfg,
           });
-          if (!result && enginePref === 'gpu') {
-            throw new Error(
-              '本机尚未启动 GPT-SoVITS(9880) 或 Kokoro(8880) 显卡服务，请在设置中改为「智能自动」或先打开显卡模型',
-            );
-          }
         }
 
         if (!result) {

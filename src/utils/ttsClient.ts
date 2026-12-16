@@ -277,9 +277,7 @@ export async function synthesizeViaBackendNode(params: {
   const engineChoice =
     params.node.preferredEngine !== 'auto'
       ? params.node.preferredEngine
-      : voice.prefersGpu
-        ? 'gpu'
-        : 'auto';
+      : 'auto';
 
   const isOpenAiSpeechPath = /\/v1\/audio\/speech$/i.test(targetUrl);
   const payload = isOpenAiSpeechPath
@@ -300,52 +298,93 @@ export async function synthesizeViaBackendNode(params: {
         response_format: 'mp3',
       };
 
-  const timeoutMs = params.timeoutMs ?? (params.node.id === 'cloud' ? 9000 : 4800);
-  const timed = createTimedSignal(params.signal, timeoutMs);
+  const timeoutMs = params.timeoutMs ?? (params.node.id === 'cloud' ? 9000 : 6000);
   const startedAt = performance.now();
 
+  const executeOnce = async (): Promise<Blob> => {
+    const timed = createTimedSignal(params.signal, timeoutMs);
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+        signal: timed.signal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(
+          `${params.node.name} 返回错误 (${res.status})：${errText.slice(0, 90) || '请检查后端是否在线'}`,
+        );
+      }
+
+      const rawBlob = await res.blob();
+      if (params.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (!rawBlob.size) {
+        throw new Error(`${params.node.name} 返回了空音频`);
+      }
+
+      recordTtsNetworkRequest(performance.now() - startedAt);
+
+      if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
+        return new Blob([rawBlob], {type: 'audio/mpeg'});
+      }
+      return rawBlob;
+    } catch (err) {
+      if (params.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (timed.didTimeout()) {
+        throw new Error(`${params.node.name} 连接超时`);
+      }
+      if (isAbortError(err)) {
+        throw createAbortError();
+      }
+      throw err;
+    } finally {
+      timed.cleanup();
+    }
+  };
+
   try {
-    const res = await fetch(targetUrl, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-      signal: timed.signal,
-    });
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(
-        `${params.node.name} 返回错误 (${res.status})：${errText.slice(0, 90) || '请检查后端是否在线'}`,
-      );
-    }
-
-    const rawBlob = await res.blob();
-    if (params.signal?.aborted) {
-      throw createAbortError();
-    }
-    if (!rawBlob.size) {
-      throw new Error(`${params.node.name} 返回了空音频`);
-    }
-
-    recordTtsNetworkRequest(performance.now() - startedAt);
-
-    if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
-      return new Blob([rawBlob], {type: 'audio/mpeg'});
-    }
-    return rawBlob;
+    return await executeOnce();
   } catch (err) {
-    if (params.signal?.aborted) {
+    if (params.signal?.aborted || isAbortError(err)) {
       throw createAbortError();
     }
-    if (timed.didTimeout()) {
-      throw new Error(`${params.node.name} 连接超时`);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isNetworkFetchError = /load failed|failed to fetch|networkerror|network request failed/i.test(
+      rawMsg,
+    );
+
+    if (isNetworkFetchError) {
+      // Fresh trycloudflare.com subdomains can take a few seconds to propagate DNS; retry once
+      await new Promise((r) => setTimeout(r, 800));
+      if (params.signal?.aborted) {
+        throw createAbortError();
+      }
+      try {
+        return await executeOnce();
+      } catch (retryErr) {
+        if (params.signal?.aborted || isAbortError(retryErr)) {
+          throw createAbortError();
+        }
+        const inWeChat =
+          typeof navigator !== 'undefined' && /MicroMessenger/i.test(navigator.userAgent);
+        if (inWeChat) {
+          throw new Error(
+            `${params.node.name} 无法连接：检测到你在微信内打开，请点右上角「···」选「在默认浏览器(Safari)中打开」再试！`,
+          );
+        }
+        throw new Error(
+          `${params.node.name} 网络无法直连（常见原因：① 刚开启的免费隧道需等 15 秒生效后点重试；② 手机当前网络拦截了 trycloudflare.com，建议切换 5G/Wi-Fi 或改用 24h 云端节点）`,
+        );
+      }
     }
-    if (isAbortError(err)) {
-      throw createAbortError();
-    }
+
     throw err instanceof Error ? err : new Error(`${params.node.name} 连接失败`);
-  } finally {
-    timed.cleanup();
   }
 }
 

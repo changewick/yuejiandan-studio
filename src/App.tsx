@@ -108,6 +108,10 @@ export default function App() {
       return true;
     }
   });
+  const [isWeChatBrowser] = useState<boolean>(() => {
+    if (typeof navigator === 'undefined') return false;
+    return /MicroMessenger/i.test(navigator.userAgent);
+  });
   const [dismissedIframeBanner, setDismissedIframeBanner] = useState(false);
 
   const paragraphRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -650,6 +654,21 @@ export default function App() {
 
       {/* Main Reading Canvas */}
       <main className="mx-auto max-w-2xl px-3.5 pt-4 pb-36 sm:px-6">
+        {/* WeChat in-app WebView warning */}
+        {isWeChatBrowser && (
+          <div
+            className="mb-3 rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed"
+            style={{
+              backgroundColor: '#FEF3C7',
+              color: '#92400E',
+              border: '1px solid #F59E0B',
+            }}
+          >
+            <strong>⚠️ 检测到当前在微信内打开：</strong>微信内置浏览器容易拦截语音节点连接且无法添加到桌面。请点右上角{' '}
+            <strong>「···」➔「在默认浏览器 (Safari) 中打开」</strong>，再用 iPhone 自带相机扫码绑定！
+          </div>
+        )}
+
         {/* AI Studio / iframe escape hint */}
         {isInIframe && !dismissedIframeBanner && (
           <div
