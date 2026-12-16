@@ -1,25 +1,27 @@
 /**
- * 清韵听书 — Windows 双电脑一键语音后端 (零依赖 Node.js 版)
+ * 清韵听书 — Windows 双电脑一键语音后端 (零依赖 Node.js 全自动版)
  *
- * 特点：
- * 1. 无需 npm install、无需 Python 环境：双击 .bat 0.1 秒即刻启动。
- * 2. 开箱自带 2026 最新 Edge Neural v2 (Sec-MS-GEC v2) 极速女声 (~0.3秒出音频，无每日限额)。
- * 3. 智能桥接 4060 显卡模型：若本机同时开启了 GPT-SoVITS (9880端口) 或 Kokoro (8880端口)，
- *    自动优先调用显卡合成专属克隆女声（如 jok）；未开启显卡模型时无缝回退内置极速晓晓。
- * 4. 自动读取 cloudflared 隧道日志并在本机浏览器展示「电脑 1 / 电脑 2」离线二维码，iPhone 相机一扫即绑！
+ * 升级特性：
+ * 1. 先秒启本机 http://127.0.0.1:8788 服务确认监听成功后，再自动弹出浏览器，彻底杜绝「127.0.0.1 拒绝连接」。
+ * 2. 内置国内多镜像自动下载 cloudflared.exe + 强制 `--protocol http2`（解决国内运营商阻断 UDP QUIC 导致建隧失败），
+ *    并在网页上实时展示下载百分比与隧道状态。
+ * 3. 开箱自带 2026 最新 Edge Neural v2 (Sec-MS-GEC v2) 极速女声 (~0.3秒出音频，无每日限额)。
+ * 4. 智能桥接 4060 显卡模型：若本机同时开启 GPT-SoVITS (9880) 或 Kokoro (8880)，自动优先调用显卡音色。
  */
 
+import {exec, spawn} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
-import {existsSync, readFileSync} from 'node:fs';
-import {createServer} from 'node:http';
-import {hostname} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {createWriteStream, existsSync, readFileSync, renameSync, statSync, unlinkSync} from 'node:fs';
+import http, {createServer} from 'node:http';
+import https from 'node:https';
+import {hostname, platform} from 'node:os';
+import {basename, dirname, join} from 'node:path';
 import tls from 'node:tls';
 import {fileURLToPath} from 'node:url';
 import {renderQrSvg} from './qr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT || 8788);
+const DEFAULT_PORT = Number(process.env.PORT || 8788);
 const APP_URL = 'https://changewick.github.io/yuejiandan-studio/';
 
 const CHROMIUM_FULL_VERSION = '143.0.3650.75';
@@ -32,6 +34,12 @@ const DRM_PREFIX_BUF = Buffer.from(
   'Copyright (C) Microsoft Corporation. All rights reserved.',
   'ascii',
 );
+
+const CLOUDFLARED_MIRRORS = [
+  'https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe',
+  'https://gh-proxy.com/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe',
+  'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe',
+];
 
 const CS64_COEFFICIENTS = [
   [0xe82e91b1, 0xb32700d0],
@@ -57,6 +65,15 @@ const CORS_HEADERS = {
   'Access-Control-Max-Age': '86400',
 };
 
+// Live runtime tunnel state managed inside Node
+const tunnelState = {
+  url: process.env.PUBLIC_TUNNEL_URL || '',
+  phase: 'idle', // 'idle' | 'downloading' | 'starting' | 'ready' | 'error'
+  progressText: '准备启动安全隧道…',
+  errorText: '',
+  proc: null,
+};
+
 function loadConfig() {
   const defaults = {
     pcName: hostname() || 'Windows电脑',
@@ -79,6 +96,9 @@ function loadConfig() {
 }
 
 function detectTunnelUrl(cfg) {
+  if (tunnelState.url && /^https:\/\//i.test(tunnelState.url)) {
+    return tunnelState.url.replace(/\/+$/, '');
+  }
   if (cfg.publicTunnelUrl && /^https:\/\//i.test(cfg.publicTunnelUrl.trim())) {
     return cfg.publicTunnelUrl.trim().replace(/\/+$/, '');
   }
@@ -90,6 +110,252 @@ function detectTunnelUrl(cfg) {
     return matches && matches.length > 0 ? matches[matches.length - 1] : '';
   } catch {
     return '';
+  }
+}
+
+function openLocalBrowser(targetUrl) {
+  if (platform() === 'win32') {
+    exec(`start "" "${targetUrl}"`);
+  } else if (platform() === 'darwin') {
+    exec(`open "${targetUrl}"`);
+  }
+}
+
+// ============================================================================
+// Built-in HTTP/HTTPS helpers (works on Node 16 / 18 / 20 / 22 / 24)
+// ============================================================================
+
+function httpRequestBuffer(targetUrl, {method = 'GET', headers = {}, body = null, timeoutMs = 8000} = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(targetUrl);
+    const lib = u.protocol === 'https:' ? https : http;
+    const reqHeaders = {...headers};
+    let bodyBuf = null;
+    if (body !== null && body !== undefined) {
+      bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf-8');
+      reqHeaders['Content-Length'] = bodyBuf.length;
+    }
+
+    const req = lib.request(
+      u,
+      {
+        method,
+        headers: reqHeaders,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            buffer: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+function downloadFileWithRedirects(fileUrl, destPath, onProgress, maxRedirects = 5) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(fileUrl);
+    const lib = u.protocol === 'https:' ? https : http;
+
+    const req = lib.get(
+      u,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) QingyunPC/2.0',
+        },
+      },
+      (res) => {
+        const code = res.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
+          res.resume();
+          if (maxRedirects <= 0) {
+            reject(new Error('重定向次数过多'));
+            return;
+          }
+          const nextUrl = new URL(res.headers.location, fileUrl).toString();
+          downloadFileWithRedirects(nextUrl, destPath, onProgress, maxRedirects - 1).then(
+            resolve,
+            reject,
+          );
+          return;
+        }
+
+        if (code !== 200) {
+          res.resume();
+          reject(new Error(`HTTP ${code}`));
+          return;
+        }
+
+        const totalBytes = Number(res.headers['content-length'] || 0);
+        let receivedBytes = 0;
+        const out = createWriteStream(destPath);
+
+        res.on('data', (chunk) => {
+          receivedBytes += chunk.length;
+          if (onProgress) onProgress(receivedBytes, totalBytes);
+        });
+
+        res.pipe(out);
+
+        out.on('finish', () => {
+          out.close(() => {
+            if (receivedBytes < 5 * 1024 * 1024) {
+              reject(new Error('下载文件不完整'));
+            } else {
+              resolve();
+            }
+          });
+        });
+
+        out.on('error', (err) => {
+          try {
+            unlinkSync(destPath);
+          } catch {
+            // ignore
+          }
+          reject(err);
+        });
+      },
+    );
+
+    req.setTimeout(25000, () => {
+      req.destroy(new Error('连接下载源超时'));
+    });
+    req.on('error', reject);
+  });
+}
+
+async function ensureCloudflaredBinary() {
+  const exePath = join(__dirname, 'cloudflared.exe');
+  if (existsSync(exePath)) {
+    try {
+      const st = statSync(exePath);
+      if (st.size > 10 * 1024 * 1024) {
+        return exePath;
+      }
+      unlinkSync(exePath);
+    } catch {
+      // redownload
+    }
+  }
+
+  tunnelState.phase = 'downloading';
+  const tmpPath = join(__dirname, `cloudflared.download.${process.pid}.tmp`);
+
+  for (let i = 0; i < CLOUDFLARED_MIRRORS.length; i++) {
+    const mirrorUrl = CLOUDFLARED_MIRRORS[i];
+    const mirrorLabel = i === 0 ? '国内高速镜像 1' : i === 1 ? '国内高速镜像 2' : 'GitHub 官方源';
+    tunnelState.progressText = `首次运行：正在从【${mirrorLabel}】自动下载安全隧道组件…`;
+    console.log(`[隧道] ${tunnelState.progressText}`);
+
+    try {
+      await downloadFileWithRedirects(mirrorUrl, tmpPath, (received, total) => {
+        const mb = (received / (1024 * 1024)).toFixed(1);
+        const pct = total > 0 ? ` (${Math.min(99, Math.round((received / total) * 100))}%)` : '';
+        tunnelState.progressText = `正在从【${mirrorLabel}】下载安全隧道组件：已下载 ${mb} MB${pct}…`;
+      });
+
+      renameSync(tmpPath, exePath);
+      console.log('[隧道] cloudflared.exe 下载完成！');
+      return exePath;
+    } catch (err) {
+      console.log(`[隧道] ${mirrorLabel} 下载未成功 (${err.message})，自动尝试下一线路…`);
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  throw new Error(
+    '自动下载 cloudflared.exe 超时。你也可以先使用 24h 免费 Cloudflare Worker 云端节点（无需电脑开机）。',
+  );
+}
+
+async function launchCloudflareTunnel(localPort) {
+  if (platform() !== 'win32') return;
+  if (tunnelState.proc) {
+    try {
+      tunnelState.proc.kill();
+    } catch {
+      // ignore
+    }
+    tunnelState.proc = null;
+  }
+
+  try {
+    tunnelState.url = '';
+    tunnelState.errorText = '';
+    const exePath = await ensureCloudflaredBinary();
+
+    tunnelState.phase = 'starting';
+    tunnelState.progressText = '正在建立免费 HTTPS 公网安全隧道（HTTP/2 兼容模式，约需 3~6 秒）…';
+    console.log(`[隧道] ${tunnelState.progressText}`);
+
+    // `--protocol http2` avoids Mainland China ISP UDP QUIC blocking!
+    const child = spawn(
+      exePath,
+      [
+        'tunnel',
+        '--protocol',
+        'http2',
+        '--url',
+        `http://127.0.0.1:${localPort}`,
+        '--no-autoupdate',
+      ],
+      {
+        cwd: __dirname,
+        windowsHide: true,
+      },
+    );
+
+    tunnelState.proc = child;
+
+    const inspectOutput = (chunk) => {
+      const text = chunk.toString('utf-8');
+      const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+      if (match && !tunnelState.url) {
+        tunnelState.url = match[0];
+        tunnelState.phase = 'ready';
+        tunnelState.progressText = '安全隧道已接通！';
+        console.log(`\n========================================================`);
+        console.log(`  [成功] 公网 HTTPS 隧道已生成: ${tunnelState.url}`);
+        console.log(`  请打开浏览器 http://127.0.0.1:${localPort} 用手机相机扫码绑定！`);
+        console.log(`========================================================\n`);
+      }
+    };
+
+    child.stdout.on('data', inspectOutput);
+    child.stderr.on('data', inspectOutput);
+
+    child.on('error', (err) => {
+      tunnelState.phase = 'error';
+      tunnelState.errorText = `启动 cloudflared 失败：${err.message}`;
+    });
+
+    child.on('exit', (code) => {
+      if (!tunnelState.url && tunnelState.phase !== 'downloading') {
+        tunnelState.phase = 'error';
+        tunnelState.errorText = `隧道进程已退出 (code ${code ?? 0})，可点击下方「重新连接隧道」重试。`;
+      }
+    });
+  } catch (err) {
+    tunnelState.phase = 'error';
+    tunnelState.errorText = err instanceof Error ? err.message : String(err);
+    console.error(`[隧道提示] ${tunnelState.errorText}`);
   }
 }
 
@@ -176,7 +442,6 @@ export function generateSecMsGecV2Sync(unixSeconds = Date.now() / 1000) {
 
 // ============================================================================
 // Zero-Dependency RFC-6455 TLS WebSocket Client for Edge Neural TTS v2
-// Works identically on Node 18 / 20 / 22 / 24 without `ws` npm package
 // ============================================================================
 
 function encodeClientWsFrame(opcode, payloadBuf) {
@@ -356,7 +621,6 @@ function synthesizeEdgeOverTls({connectHost, hostHeader, pathWithQuery, text, vo
           }
         }
       } else if (opcode === 0x9) {
-        // Ping -> Pong
         socket.write(encodeClientWsFrame(0xa, payload));
       } else if (opcode === 0x8) {
         if (mp3Chunks.length > 0) finishOk();
@@ -398,7 +662,6 @@ function synthesizeEdgeOverTls({connectHost, hostHeader, pathWithQuery, text, vo
         recvBuf = recvBuf.subarray(offset + maskBytes + len);
 
         if (opcode >= 0x8) {
-          // Control frame
           handleCompleteWsMessage(opcode, payload);
         } else if (opcode !== 0) {
           if (fin) {
@@ -509,29 +772,18 @@ async function synthesizeEdgeBuiltIn({text, voice, pitchOffset}) {
 // Optional Local 4060 GPU Bridge (GPT-SoVITS port 9880 / Kokoro port 8880)
 // ============================================================================
 
-async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, {...options, signal: controller.signal});
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function detectLocalGpuStatus(cfg) {
-  // Fast 450ms loopback check so /health responds immediately
   try {
     const kokoroHealth = cfg.kokoroUrl.replace(/\/v1\/audio\/speech.*$/i, '/health');
-    const r = await fetchWithTimeout(kokoroHealth, {method: 'GET'}, 450);
-    if (r.ok) return {ready: true, type: 'kokoro'};
+    const r = await httpRequestBuffer(kokoroHealth, {method: 'GET', timeoutMs: 450});
+    if (r.status >= 200 && r.status < 300) return {ready: true, type: 'kokoro'};
   } catch {
     // ignore
   }
   try {
     const u = new URL(cfg.gptSovitsUrl);
-    const r = await fetchWithTimeout(`${u.origin}/`, {method: 'GET'}, 450);
-    if (r.status < 500) return {ready: true, type: 'gpt-sovits'};
+    const r = await httpRequestBuffer(`${u.origin}/`, {method: 'GET', timeoutMs: 450});
+    if (r.status > 0 && r.status < 500) return {ready: true, type: 'gpt-sovits'};
   } catch {
     // ignore
   }
@@ -539,7 +791,6 @@ async function detectLocalGpuStatus(cfg) {
 }
 
 async function trySynthesizeLocalGpu({text, kokoroVoice, cfg}) {
-  // 1. Try GPT-SoVITS v2 (port 9880) if configured or listening
   if (cfg.gptSovitsUrl) {
     try {
       const payload = {
@@ -551,56 +802,43 @@ async function trySynthesizeLocalGpu({text, kokoroVoice, cfg}) {
         media_type: 'wav',
         streaming_mode: false,
       };
-      const res = await fetchWithTimeout(
-        cfg.gptSovitsUrl,
-        {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(payload),
-        },
-        12000,
-      );
-      if (res.ok) {
-        const arr = Buffer.from(await res.arrayBuffer());
-        if (arr.length > 100) {
-          return {
-            buffer: arr,
-            contentType: res.headers.get('content-type') || 'audio/wav',
-            engine: 'gpt-sovits-gpu',
-          };
-        }
+      const res = await httpRequestBuffer(cfg.gptSovitsUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+        timeoutMs: 12000,
+      });
+      if (res.status >= 200 && res.status < 300 && res.buffer.length > 100) {
+        return {
+          buffer: res.buffer,
+          contentType: res.headers['content-type'] || 'audio/wav',
+          engine: 'gpt-sovits-gpu',
+        };
       }
     } catch {
-      // GPT-SoVITS not running -> try Kokoro next
+      // GPT-SoVITS not running
     }
   }
 
-  // 2. Try Kokoro-FastAPI (port 8880)
   if (cfg.kokoroUrl) {
     try {
-      const res = await fetchWithTimeout(
-        cfg.kokoroUrl,
-        {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            model: 'kokoro',
-            input: text,
-            voice: kokoroVoice || 'zf_xiaoxiao',
-            response_format: 'mp3',
-          }),
-        },
-        10000,
-      );
-      if (res.ok) {
-        const arr = Buffer.from(await res.arrayBuffer());
-        if (arr.length > 100) {
-          return {
-            buffer: arr,
-            contentType: res.headers.get('content-type') || 'audio/mpeg',
-            engine: 'kokoro-gpu',
-          };
-        }
+      const res = await httpRequestBuffer(cfg.kokoroUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          model: 'kokoro',
+          input: text,
+          voice: kokoroVoice || 'zf_xiaoxiao',
+          response_format: 'mp3',
+        }),
+        timeoutMs: 10000,
+      });
+      if (res.status >= 200 && res.status < 300 && res.buffer.length > 100) {
+        return {
+          buffer: res.buffer,
+          contentType: res.headers['content-type'] || 'audio/mpeg',
+          engine: 'kokoro-gpu',
+        };
       }
     } catch {
       // Kokoro not running
@@ -614,7 +852,7 @@ async function trySynthesizeLocalGpu({text, kokoroVoice, cfg}) {
 // Local QR Pairing Dashboard HTML
 // ============================================================================
 
-function renderPairingPage({cfg, tunnelUrl, gpuStatus}) {
+function renderPairingPage({cfg, tunnelUrl, gpuStatus, actualPort}) {
   const pc1Link = tunnelUrl
     ? `${APP_URL}?bindSlot=pc1&url=${encodeURIComponent(tunnelUrl)}&name=${encodeURIComponent(`电脑1(${cfg.pcName})`)}`
     : '';
@@ -625,45 +863,50 @@ function renderPairingPage({cfg, tunnelUrl, gpuStatus}) {
   const qrPc1 = pc1Link ? renderQrSvg(pc1Link, 196) : '';
   const qrPc2 = pc2Link ? renderQrSvg(pc2Link, 196) : '';
 
+  const shouldAutoRefresh = !tunnelUrl && tunnelState.phase !== 'error';
+
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  ${!tunnelUrl ? '<meta http-equiv="refresh" content="2" />' : ''}
+  ${shouldAutoRefresh ? '<meta http-equiv="refresh" content="2" />' : ''}
   <title>清韵听书 · 电脑后端扫码配对台 (${cfg.pcName})</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Microsoft YaHei", sans-serif; background: #FAF8F3; color: #1F1D1A; margin: 0; padding: 24px 16px; }
-    .wrap { max-width: 720px; margin: 0 auto; }
+    .wrap { max-width: 740px; margin: 0 auto; }
     .card { background: #FFF; border: 1px solid #E5DFD2; border-radius: 20px; padding: 24px; box-shadow: 0 8px 24px rgba(0,0,0,0.05); margin-bottom: 18px; }
-    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-right: 8px; }
+    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-right: 8px; margin-bottom: 6px; }
     .ok { background: #E7F5EC; color: #176B3A; }
     .wait { background: #FEF3C7; color: #92400E; }
-    h1 { font-size: 21px; margin: 12px 0 6px; }
+    .err { background: #FEE2E2; color: #991B1B; }
+    h1 { font-size: 21px; margin: 10px 0 6px; }
     p { font-size: 14px; color: #5C574F; line-height: 1.6; margin: 6px 0; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-top: 16px; }
     .qr-box { border: 1.5px solid #E5DFD2; border-radius: 16px; padding: 18px; text-align: center; background: #FAF8F3; }
     .qr-box h3 { margin: 0 0 6px; font-size: 16px; color: #8C4A32; }
     .qr-svg { display: inline-block; padding: 10px; background: #FFF; border-radius: 12px; border: 1px solid #E5DFD2; margin: 10px 0; }
-    .url-bar { background: #F2EFE7; padding: 10px 12px; border-radius: 10px; font-family: Consolas, monospace; font-size: 13px; word-break: break-all; margin-top: 10px; }
+    .url-bar { background: #F2EFE7; padding: 12px 14px; border-radius: 12px; font-family: Consolas, monospace; font-size: 13px; word-break: break-all; margin-top: 12px; line-height: 1.5; }
     button { background: #8C4A32; color: #FFF; border: none; border-radius: 10px; padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.sec { background: #E5DFD2; color: #1F1D1A; }
+    input { padding: 9px 12px; border-radius: 10px; border: 1px solid #D8C9AA; font-size: 13px; width: 320px; max-width: 100%; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
       <div>
-        <span class="pill ok">🟢 本机语音服务运行中 (端口 ${PORT})</span>
+        <span class="pill ok">🟢 本机语音服务已就绪 (127.0.0.1:${actualPort})</span>
         <span class="pill ${gpuStatus.ready ? 'ok' : 'wait'}">
           ${gpuStatus.ready ? `🚀 显卡模型已就绪 (${gpuStatus.type})` : '⚡ 内置极速晓晓女声已就绪 (免装显卡模型)'}
         </span>
       </div>
       <h1>清韵听书 · Windows 双电脑一键后端 (${cfg.pcName})</h1>
-      <p>保持黑色的命令行窗口不要关闭。拿起 <strong>iPhone 原生相机</strong> 直接扫描下方对应二维码，Safari 会自动打开清韵听书并完成绑定，<strong>全程零手输网址！</strong></p>
+      <p>保持黑色的命令行窗口不要关闭。下方二维码生成后，拿起 <strong>iPhone 原生相机</strong> 扫一下即可自动绑定到手机 Safari，<strong>全程零手输网址！</strong></p>
 
       ${
         tunnelUrl
-          ? `<div class="url-bar">当前公网 HTTPS 安全隧道（Wi-Fi 与出门 5G 均可用）：<strong>${tunnelUrl}</strong></div>
+          ? `<div class="url-bar">🟢 当前公网 HTTPS 安全隧道（家里 Wi-Fi 与出门 5G 均可用）：<br/><strong>${tunnelUrl}</strong></div>
              <div class="grid">
                <div class="qr-box">
                  <h3>📱 扫码绑定为【电脑 1（主力机）】</h3>
@@ -676,14 +919,29 @@ function renderPairingPage({cfg, tunnelUrl, gpuStatus}) {
                  <div class="qr-svg">${qrPc2}</div>
                </div>
              </div>`
-          : `<div class="url-bar" style="color:#92400E;">⏳ 正在为你自动分配免费 HTTPS 公网隧道，页面每 2 秒自动刷新（若仅本机调试可使用 http://127.0.0.1:${PORT}）…</div>`
+          : tunnelState.phase === 'error'
+            ? `<div class="url-bar err" style="font-family:sans-serif;">
+                 <div><strong>⚠️ 公网隧道连接提示：</strong>${tunnelState.errorText}</div>
+                 <div style="margin-top:10px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                   <button onclick="fetch('/retry-tunnel',{method:'POST'}).then(()=>location.reload())">🔄 重新连接免费隧道</button>
+                   <span style="font-size:12px;color:#5C574F;">或者如果你有 Tailscale / 其他 https 穿透地址，可在下方填入生成二维码：</span>
+                 </div>
+                 <form onsubmit="event.preventDefault(); fetch('/set-tunnel?url='+encodeURIComponent(this.u.value),{method:'POST'}).then(()=>location.reload())" style="margin-top:10px; display:flex; flex-wrap:wrap; gap:8px;">
+                   <input name="u" placeholder="https://你的自定义隧道域名" />
+                   <button type="submit" class="sec">生成扫码二维码</button>
+                 </form>
+               </div>`
+            : `<div class="url-bar" style="color:#92400E; font-family:sans-serif;">
+                 ⏳ <strong>${tunnelState.progressText}</strong><br/>
+                 <span style="font-size:12px;">页面每 2 秒自动刷新，完成后将在此处直接弹出扫码二维码…</span>
+               </div>`
       }
 
-      <div style="margin-top: 18px; display: flex; align-items: center; gap: 12px;">
-        <button onclick="const a = new Audio('/tts?text=' + encodeURIComponent('你好呀，电脑一键后端已经连接成功，现在可以流畅听完五万字长文啦。')); a.play();">
-          🔊 点此在本机试听一句
+      <div style="margin-top: 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;">
+        <button onclick="const a = new Audio('/tts?text=' + encodeURIComponent('你好呀，电脑一键后端已经启动成功，现在可以流畅听完五万字长文啦。')); a.play();">
+          🔊 点此先在电脑上试听一句
         </button>
-        <span style="font-size:12px;color:#847D73;">听到女声即代表本机合成 100% 正常</span>
+        <span style="font-size:12px;color:#847D73;">听到清晰女声即代表本机语音引擎 100% 正常</span>
       </div>
     </div>
   </div>
@@ -720,7 +978,18 @@ function readJsonBody(req) {
   });
 }
 
-export function startPcServer(port = PORT) {
+export function startPcServer(options = {}) {
+  const normalizedOpts =
+    typeof options === 'number'
+      ? {port: options, autoOpenBrowser: false, autoStartTunnel: false}
+      : {
+          port: options.port || DEFAULT_PORT,
+          autoOpenBrowser: Boolean(options.autoOpenBrowser),
+          autoStartTunnel: Boolean(options.autoStartTunnel),
+        };
+
+  let activePort = normalizedOpts.port;
+
   const server = createServer(async (req, res) => {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, CORS_HEADERS);
@@ -729,7 +998,7 @@ export function startPcServer(port = PORT) {
     }
 
     const cfg = loadConfig();
-    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    const url = new URL(req.url || '/', `http://127.0.0.1:${activePort}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
     if (req.method === 'GET' && path === '/health') {
@@ -738,18 +1007,39 @@ export function startPcServer(port = PORT) {
       res.end(
         JSON.stringify({
           ok: true,
+          app: 'qingyun-pc-backend',
           name: cfg.pcName,
           engine: gpu.ready ? `${gpu.type}+edge-v2` : 'edge-v2',
           gpuReady: gpu.ready,
+          tunnelUrl: detectTunnelUrl(cfg),
         }),
       );
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/retry-tunnel') {
+      void launchCloudflareTunnel(activePort);
+      res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+      res.end(JSON.stringify({ok: true}));
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/set-tunnel') {
+      const custom = (url.searchParams.get('url') || '').trim().replace(/\/+$/, '');
+      if (/^https:\/\//i.test(custom)) {
+        tunnelState.url = custom;
+        tunnelState.phase = 'ready';
+        tunnelState.errorText = '';
+      }
+      res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+      res.end(JSON.stringify({ok: true, url: tunnelState.url}));
       return;
     }
 
     if (req.method === 'GET' && path === '/') {
       const tunnelUrl = detectTunnelUrl(cfg);
       const gpuStatus = await detectLocalGpuStatus(cfg);
-      const html = renderPairingPage({cfg, tunnelUrl, gpuStatus});
+      const html = renderPairingPage({cfg, tunnelUrl, gpuStatus, actualPort: activePort});
       res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'text/html; charset=utf-8'});
       res.end(html);
       return;
@@ -785,7 +1075,6 @@ export function startPcServer(port = PORT) {
         const clippedText = text.slice(0, 1500);
         let result = null;
 
-        // Prefer 4060 local GPU when engine is 'gpu' or 'auto'
         if (enginePref === 'gpu' || enginePref === 'auto') {
           result = await trySynthesizeLocalGpu({
             text: clippedText,
@@ -829,17 +1118,54 @@ export function startPcServer(port = PORT) {
     res.end(JSON.stringify({error: 'Not Found'}));
   });
 
-  server.listen(port, '127.0.0.1', () => {
+  server.on('error', async (err) => {
+    if (err && err.code === 'EADDRINUSE') {
+      // Check if an earlier instance of qingyun-pc-backend is already running on activePort
+      try {
+        const probe = await httpRequestBuffer(`http://127.0.0.1:${activePort}/health`, {
+          timeoutMs: 1200,
+        });
+        if (probe.status === 200 && probe.buffer.toString('utf-8').includes('qingyun-pc-backend')) {
+          console.log(`[提示] 清韵电脑后端已在端口 ${activePort} 运行中，正在为你直接打开配对页面…`);
+          if (normalizedOpts.autoOpenBrowser) {
+            openLocalBrowser(`http://127.0.0.1:${activePort}`);
+          }
+          return;
+        }
+      } catch {
+        // Another app is using activePort -> try next port
+      }
+      activePort += 1;
+      console.log(`[提示] 端口被其他程序占用，自动切换到新端口 ${activePort}…`);
+      server.listen(activePort, '127.0.0.1');
+      return;
+    }
+    console.error('[错误] 启动本地服务失败：', err);
+  });
+
+  server.listen(activePort, '127.0.0.1', () => {
+    const localUrl = `http://127.0.0.1:${activePort}`;
     console.log(`\n========================================================`);
-    console.log(`  清韵听书 · 电脑端语音服务已启动: http://127.0.0.1:${port}`);
-    console.log(`  请在弹出的浏览器页面中用 iPhone 相机扫码一键绑定！`);
+    console.log(`  清韵听书 · 本机语音服务启动成功: ${localUrl}`);
+    console.log(`  保持此窗口开启即可持续为 iPhone 提供极速朗读！`);
     console.log(`========================================================\n`);
+
+    if (normalizedOpts.autoOpenBrowser) {
+      openLocalBrowser(localUrl);
+    }
+    if (normalizedOpts.autoStartTunnel) {
+      void launchCloudflareTunnel(activePort);
+    }
   });
 
   return server;
 }
 
-// Run immediately when executed directly via `node server.mjs`
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  startPcServer();
+// Case-insensitive basename check so direct `node server.mjs` works on all Windows drive/path styles
+const invokedScript = process.argv[1] ? basename(process.argv[1]).toLowerCase() : '';
+if (invokedScript === 'server.mjs') {
+  startPcServer({
+    autoOpenBrowser: true,
+    autoStartTunnel: true,
+  });
 }

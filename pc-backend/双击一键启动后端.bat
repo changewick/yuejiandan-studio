@@ -1,59 +1,73 @@
 @echo off
-chcp 65001 >nul
-setlocal EnableDelayedExpansion
+setlocal
 cd /d "%~dp0"
-title 清韵听书 - Windows 双电脑一键语音后端
+title Qingyun TTS - Windows PC Backend
 
-echo ========================================================
-echo   清韵听书 · Windows 双电脑一键语音后端启动器
-echo   免装 Python / 免装复杂模型 / 手机相机一扫即连
-echo ========================================================
-echo.
-
-where node >nul 2>nul
-if %errorlevel% neq 0 (
-    if exist "%ProgramFiles%\nodejs\node.exe" (
-        set "PATH=%ProgramFiles%\nodejs;%PATH%"
-    )
-)
-
-where node >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [提示] 检测到当前电脑尚未安装 Node.js 运行环境，正在调用系统 winget 自动安装...
-    winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements
-    set "PATH=%ProgramFiles%\nodejs;%PATH%"
-)
-
-where node >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [错误] 未能自动找到 Node.js，请先从 https://nodejs.org 下载安装 LTS 版本后再双击本脚本。
+if not exist "%~dp0start.mjs" (
+    echo [ERROR] Please EXTRACT the entire ZIP folder to Desktop before running!
+    echo         Do NOT double-click directly inside WinRAR / 360Zip / 7-Zip preview.
+    powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show([string][char[]]@(0x8BF7,0x5148,0x628A,0x6574,0x4E2A,0x538B,0x7F29,0x5305,0x3010,0x5B8C,0x6574,0x89E3,0x538B,0x3011,0x5230,0x684C,0x9762,0x6587,0x4EF6,0x5939,0xFF0C,0x518D,0x8FDB,0x5165,' ','p','c','-','b','a','c','k','e','n','d',' ',0x53CC,0x51FB,0x8FD0,0x884C,0xFF01,0x0A,0xFF08,0x4E0D,0x8981,0x76F4,0x63A5,0x5728,0x538B,0x7F29,0x8F6F,0x4EF6,0x9884,0x89C8,0x7A97,0x53E3,0x91CC,0x53CC,0x51FB,0xFF09), 'Qingyun TTS')" >nul 2>nul
     pause
     exit /b 1
 )
 
-if not exist "cloudflared.exe" (
-    echo [1/3] 首次运行：正在自动下载官方免费 HTTPS 安全隧道组件 cloudflared.exe ...
-    curl.exe -L -f --retry 2 -o "cloudflared.exe.tmp" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
-    if exist "cloudflared.exe.tmp" (
-        move /y "cloudflared.exe.tmp" "cloudflared.exe" >nul
-        echo       下载完成！
-    ) else (
-        echo [提示] cloudflared.exe 下载较慢或网络受限，如果你装了 Tailscale 也可直接用 Tailscale Funnel 映射 8788 端口。
+set "NODE_BIN="
+
+if exist "%~dp0node.exe" (
+    set "NODE_BIN=%~dp0node.exe"
+    goto :run_server
+)
+
+where node >nul 2>nul
+if not errorlevel 1 (
+    set "NODE_BIN=node"
+    goto :run_server
+)
+
+if exist "%ProgramFiles%\nodejs\node.exe" (
+    set "NODE_BIN=%ProgramFiles%\nodejs\node.exe"
+    goto :run_server
+)
+
+if exist "%LocalAppData%\Programs\nodejs\node.exe" (
+    set "NODE_BIN=%LocalAppData%\Programs\nodejs\node.exe"
+    goto :run_server
+)
+
+if defined NVM_SYMLINK (
+    if exist "%NVM_SYMLINK%\node.exe" (
+        set "NODE_BIN=%NVM_SYMLINK%\node.exe"
+        goto :run_server
     )
 )
 
-if exist "tunnel.log" del /f /q "tunnel.log" >nul 2>nul
-
-if exist "cloudflared.exe" (
-    echo [2/3] 正在启动免费公网 HTTPS 安全隧道（家里 Wi-Fi 与出门 5G 均可连）...
-    start /b "" "%~dp0cloudflared.exe" tunnel --url http://127.0.0.1:8788 --no-autoupdate --logfile "%~dp0tunnel.log"
+echo ==============================================================
+echo  First-time setup: Node.js not found on this PC.
+echo  Auto-downloading portable Node.js LTS from China mirror...
+echo  (Takes ~5-15 seconds, no installation needed)
+echo ==============================================================
+curl.exe -L -f --retry 2 -o "%~dp0node.exe.tmp" "https://npmmirror.com/mirrors/node/latest-v20.x/win-x64/node.exe"
+if not exist "%~dp0node.exe.tmp" (
+    curl.exe -L -f --retry 2 -o "%~dp0node.exe.tmp" "https://nodejs.org/dist/latest-v20.x/win-x64/node.exe"
 )
 
-echo [3/3] 正在启动本机语音合成服务并打开扫码配对页面...
-start "" cmd /c "timeout /t 3 /nobreak >nul & start http://127.0.0.1:8788"
+if exist "%~dp0node.exe.tmp" (
+    move /y "%~dp0node.exe.tmp" "%~dp0node.exe" >nul
+    set "NODE_BIN=%~dp0node.exe"
+    goto :run_server
+)
 
-node "%~dp0server.mjs"
+echo [ERROR] Could not download portable Node.js automatically.
+echo Please install Node.js LTS from https://nodejs.org and retry.
+pause
+exit /b 1
 
-echo.
-echo 服务已停止。
+:run_server
+chcp 65001 >nul
+"%NODE_BIN%" "%~dp0start.mjs"
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Backend exited unexpectedly. Keep this window open to check logs.
+    pause
+)
 pause

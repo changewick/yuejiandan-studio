@@ -3,3 +3,7 @@ dist/
 .env
 .env.local
 .DS_Store
+pc-backend/*.exe
+pc-backend/*.tmp
+pc-backend/tunnel.log
+pc-backend/config.json
