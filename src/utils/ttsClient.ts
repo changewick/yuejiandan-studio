@@ -1,6 +1,10 @@
-import {DEFAULT_GEMINI_STYLE_PROMPT, getVoiceById} from '../data/voices';
+import {
+  BUILTIN_FEMALE_VOICE_IDS,
+  DEFAULT_GEMINI_STYLE_PROMPT,
+} from '../data/voices';
 import type {
-  BackendNodeConfig,
+  CustomLocalTtsConfig,
+  ExtendedVoiceItem,
   GeminiDirectConfig,
   GeminiTtsModel,
 } from '../types/reader';
@@ -12,22 +16,28 @@ import {
 import {parseScreenplayParagraph} from './scriptParser';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const GEMINI_VOICES_URL = 'https://generativelanguage.googleapis.com/v1beta/voices';
 
 export class MissingEngineConfigError extends Error {
-  constructor() {
+  constructor(mode: 'gemini' | 'gptsovits' = 'gemini') {
     super(
-      '尚未连接语音后端：请点右上角「节点与设置」，填入 24h 免费云端地址或扫码绑定电脑一键后端（也可填本地 Gemini Key）。',
+      mode === 'gptsovits'
+        ? '尚未填写本地 GPT-SoVITS 接口地址：请点右上角「设置 → 语音引擎」填入你的 /tts 接口地址，或切回「Gemini 极速免费模型」。'
+        : '请先点右上角「设置 → 语音引擎」，填入你的免费 Gemini API Key（AIza... 仅保存在本机浏览器）。',
     );
     this.name = 'MissingEngineConfigError';
   }
 }
 
 export class RateLimitError extends Error {
+  retryAfterMs: number;
   constructor(
-    message = 'Gemini 免费层请求频率已达上限（429），建议绑定 24h 免费云端后端或电脑一键后端实现无限畅读。',
+    retryAfterMs = 12_000,
+    message = 'Gemini 免费层请求频率触顶，正在自动缓冲续读…',
   ) {
     super(message);
     this.name = 'RateLimitError';
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -129,7 +139,7 @@ export function base64AudioToWavBlob(base64Data: string, mimeType?: string): Blo
   const startedAt = performance.now();
   const bytes = base64ToUint8Array(base64Data);
   if (bytes.byteLength === 0) {
-    throw new Error('返回了空音频数据');
+    throw new Error('Gemini 返回了空音频数据，请重试');
   }
 
   const blobPart = bytes as unknown as BlobPart;
@@ -153,301 +163,223 @@ export function base64AudioToWavBlob(base64Data: string, mimeType?: string): Blo
   return blob;
 }
 
-/**
- * Resolves a user-entered backend URL into its synthesis POST target.
- * Accepts bare root URLs (`https://xxx.trycloudflare.com` or `https://xxx.workers.dev`)
- * as well as full paths (`/tts`, `/api/tts`, `/v1/audio/speech`).
- */
-export function resolveBackendTtsUrl(rawEndpoint: string): string {
-  const trimmed = rawEndpoint.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    if (!parsed.pathname || parsed.pathname === '/') {
-      parsed.pathname = '/tts';
-      return parsed.toString();
-    }
-    return parsed.toString();
-  } catch {
-    return trimmed;
-  }
+// ============================================================================
+// Extended Voice Library (GET https://generativelanguage.googleapis.com/v1beta/voices)
+// ============================================================================
+
+interface RawGeminiVoice {
+  id?: string;
+  name?: string;
+  display_name?: string;
+  displayName?: string;
+  type?: string;
+  voice_type?: string;
+  voiceType?: string;
+  gender?: string;
+  language_code?: string;
+  languageCode?: string;
+  language_codes?: string[];
+  languageCodes?: string[];
+  region_code?: string;
+  regionCode?: string;
+  accent?: string;
+  persona?: string;
+  pitch?: string;
+  context?: string;
+  description?: string;
 }
 
-export function resolveBackendHealthUrl(rawEndpoint: string): string {
-  const trimmed = rawEndpoint.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    parsed.pathname = '/health';
-    parsed.search = '';
-    return parsed.toString();
-  } catch {
-    return `${trimmed}/health`;
-  }
-}
-
-function createTimedSignal(
-  callerSignal: AbortSignal | undefined,
-  timeoutMs: number,
-): {signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean} {
-  const controller = new AbortController();
-  let timedOut = false;
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  const onCallerAbort = () => {
-    clearTimeout(timer);
-    controller.abort();
+interface GeminiListVoicesResponse {
+  voices?: RawGeminiVoice[];
+  next_page_token?: string;
+  nextPageToken?: string;
+  error?: {
+    code?: number;
+    message?: string;
   };
+}
 
-  if (callerSignal) {
-    if (callerSignal.aborted) {
-      clearTimeout(timer);
-      controller.abort();
-    } else {
-      callerSignal.addEventListener('abort', onCallerAbort, {once: true});
-    }
-  }
+function normalizeGeminiVoice(raw: RawGeminiVoice): ExtendedVoiceItem | null {
+  const nameTail = raw.name ? raw.name.replace(/^voices\//, '') : '';
+  const id = (raw.id || nameTail || raw.display_name || raw.displayName || '').trim();
+  if (!id) return null;
+
+  const displayName = (raw.display_name || raw.displayName || id).trim();
+  const codeCandidates = [
+    raw.language_code,
+    raw.languageCode,
+    ...(raw.language_codes ?? []),
+    ...(raw.languageCodes ?? []),
+  ]
+    .map((c) => (typeof c === 'string' ? c.trim() : ''))
+    .filter(Boolean);
+
+  const preferredZhCode = codeCandidates.find(
+    (c) => /^(zh|cmn)/i.test(c) && !/^(yue|zh-hk)/i.test(c),
+  );
+  const languageCode = preferredZhCode || codeCandidates[0] || '';
 
   return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    cleanup: () => {
-      clearTimeout(timer);
-      callerSignal?.removeEventListener('abort', onCallerAbort);
-    },
+    id,
+    displayName,
+    gender: (raw.gender || '').trim().toLowerCase(),
+    languageCode,
+    regionCode: (raw.region_code || raw.regionCode || '').trim(),
+    accent: (raw.accent || '').trim(),
+    persona: (raw.persona || '').trim(),
+    pitch: (raw.pitch || '').trim().toLowerCase(),
+    context: (raw.context || '').trim(),
+    description: (raw.description || '').trim(),
+    voiceType: (raw.type || raw.voice_type || raw.voiceType || 'prebuilt').trim().toLowerCase(),
   };
 }
 
-/**
- * Synthesizes speech via any configured backend node:
- * - Windows PC 1-click backend (`pc1` / `pc2`)
- * - 24h zero-key Cloudflare Worker / Vercel backend (`cloud`)
- * - Direct OpenAI-compatible local server (Kokoro-FastAPI)
- */
-export async function synthesizeViaBackendNode(params: {
-  node: BackendNodeConfig;
-  text: string;
-  voiceId: string;
-  pitchOffset: number;
-  scriptMode: boolean;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}): Promise<Blob> {
-  if (params.signal?.aborted) {
-    throw createAbortError();
-  }
+export function isChineseMandarinVoice(voice: ExtendedVoiceItem): boolean {
+  const lang = voice.languageCode.toLowerCase();
+  const region = voice.regionCode.toUpperCase();
+  const textBlob = `${voice.displayName} ${voice.accent} ${voice.description} ${voice.id}`.toLowerCase();
 
-  const targetUrl = resolveBackendTtsUrl(params.node.endpointUrl);
-  if (!targetUrl) {
-    throw new Error(`${params.node.name} 尚未填写地址`);
-  }
-
-  // Detect iOS Safari HTTPS -> HTTP mixed-content pitfall early with actionable hint
   if (
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:' &&
-    targetUrl.startsWith('http://') &&
-    !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(targetUrl)
+    lang.startsWith('yue') ||
+    lang === 'zh-hk' ||
+    /cantonese|粤语|廣東話|广东话/.test(textBlob)
   ) {
-    throw new Error(
-      `${params.node.name} 使用了 http:// 局域网地址，会被 Safari 拦截；请使用电脑一键脚本生成的 https:// 地址扫码绑定`,
-    );
+    return false;
   }
 
-  const voice = getVoiceById(params.voiceId);
-  let cleanText = params.text.trim();
-  if (params.scriptMode) {
-    const parsed = parseScreenplayParagraph(cleanText);
-    if (parsed.hasCues) {
-      cleanText = parsed.spokenText
-        .replace(/<(breath|laugh|gasp)>/gi, '，')
-        .replace(/\s{2,}/g, ' ')
-        .trim();
+  return (
+    lang.startsWith('zh') ||
+    lang.startsWith('cmn') ||
+    region === 'CN' ||
+    region === 'TW' ||
+    region === 'SG' ||
+    /mandarin|chinese|普通话|中文|国语|华语|putonghua/.test(textBlob)
+  );
+}
+
+export function isFemaleOrNeutralVoice(voice: ExtendedVoiceItem): boolean {
+  if (voice.gender === 'male' || voice.gender === 'm') return false;
+  if (voice.gender === 'female' || voice.gender === 'f') return true;
+  if (BUILTIN_FEMALE_VOICE_IDS.has(voice.id)) return true;
+  return true;
+}
+
+async function fetchVoicesPages(
+  apiKey: string,
+  extraParams: Record<string, string>,
+  maxPages = 4,
+): Promise<ExtendedVoiceItem[]> {
+  const collected: ExtendedVoiceItem[] = [];
+  let pageToken = '';
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const url = new URL(GEMINI_VOICES_URL);
+    url.searchParams.set('key', apiKey);
+    url.searchParams.set('page_size', '200');
+    for (const [k, v] of Object.entries(extraParams)) {
+      if (v) url.searchParams.set(k, v);
     }
-  }
+    if (pageToken) {
+      url.searchParams.set('page_token', pageToken);
+    }
 
-  if (!cleanText) {
-    throw new Error('当前段落没有可朗读的正文');
-  }
-
-  const engineChoice =
-    params.node.preferredEngine !== 'auto'
-      ? params.node.preferredEngine
-      : 'auto';
-
-  const isOpenAiSpeechPath = /\/v1\/audio\/speech$/i.test(targetUrl);
-  const payload = isOpenAiSpeechPath
-    ? {
-        model: 'kokoro',
-        input: cleanText,
-        voice: voice.kokoroVoice,
-        response_format: 'mp3',
-      }
-    : {
-        text: cleanText,
-        input: cleanText,
-        voice: voice.edgeVoice,
-        kokoroVoice: voice.kokoroVoice,
-        voiceProfileId: voice.id,
-        pitchOffset: params.pitchOffset,
-        engine: engineChoice,
-        response_format: 'mp3',
-      };
-
-  const timeoutMs = params.timeoutMs ?? (params.node.id === 'cloud' ? 9000 : 6000);
-  const startedAt = performance.now();
-
-  const executeOnce = async (): Promise<Blob> => {
-    const timed = createTimedSignal(params.signal, timeoutMs);
+    let res: Response;
     try {
-      const res = await fetch(targetUrl, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload),
-        signal: timed.signal,
-      });
+      res = await fetch(url.toString(), {method: 'GET'});
+    } catch {
+      throw new Error('无法连接 Google Voices 接口，请检查当前网络后重试。');
+    }
 
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(
-          `${params.node.name} 返回错误 (${res.status})：${errText.slice(0, 90) || '请检查后端是否在线'}`,
-        );
-      }
-
-      const rawBlob = await res.blob();
-      if (params.signal?.aborted) {
-        throw createAbortError();
-      }
-      if (!rawBlob.size) {
-        throw new Error(`${params.node.name} 返回了空音频`);
-      }
-
-      recordTtsNetworkRequest(performance.now() - startedAt);
-
-      if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
-        return new Blob([rawBlob], {type: 'audio/mpeg'});
-      }
-      return rawBlob;
-    } catch (err) {
-      if (params.signal?.aborted) {
-        throw createAbortError();
-      }
-      if (timed.didTimeout()) {
-        throw new Error(`${params.node.name} 连接超时`);
-      }
-      if (isAbortError(err)) {
-        throw createAbortError();
-      }
+    const data = (await res.json().catch(() => null)) as GeminiListVoicesResponse | null;
+    if (!res.ok) {
+      const apiMsg = data?.error?.message ?? `HTTP ${res.status}`;
+      const err = new Error(apiMsg) as Error & {httpStatus?: number};
+      err.httpStatus = res.status;
       throw err;
-    } finally {
-      timed.cleanup();
+    }
+
+    for (const raw of data?.voices ?? []) {
+      const item = normalizeGeminiVoice(raw);
+      if (item) collected.push(item);
+    }
+
+    const next = (data?.next_page_token || data?.nextPageToken || '').trim();
+    if (!next) break;
+    pageToken = next;
+  }
+
+  return collected;
+}
+
+export async function fetchGeminiVoiceLibrary(apiKeyInput: string): Promise<ExtendedVoiceItem[]> {
+  const apiKey = apiKeyInput.trim();
+  if (!apiKey) {
+    throw new Error('请先填入你的 Gemini API Key（AIza...），再加载官方语音库。');
+  }
+
+  const byId = new Map<string, ExtendedVoiceItem>();
+  const addItems = (items: ExtendedVoiceItem[]) => {
+    for (const item of items) {
+      if (isFemaleOrNeutralVoice(item)) {
+        const existing = byId.get(item.id);
+        byId.set(item.id, existing ? {...existing, ...item} : item);
+      }
     }
   };
 
   try {
-    return await executeOnce();
+    const results = await Promise.allSettled([
+      fetchVoicesPages(apiKey, {gender: 'female', language_code: 'zh-CN'}, 2),
+      fetchVoicesPages(apiKey, {gender: 'female', language_code: 'cmn-CN'}, 2),
+      fetchVoicesPages(apiKey, {type: 'prebuilt', gender: 'female'}, 3),
+    ]);
+
+    let anySuccess = false;
+    let firstFatalError: (Error & {httpStatus?: number}) | null = null;
+
+    for (const result of results) {
+      if (result.status === 'fulfilled') {
+        anySuccess = true;
+        addItems(result.value);
+      } else {
+        const err = result.reason as Error & {httpStatus?: number};
+        if (err?.httpStatus === 401 || err?.httpStatus === 403) {
+          firstFatalError = err;
+        }
+      }
+    }
+
+    if (firstFatalError && !anySuccess) {
+      throw firstFatalError;
+    }
+
+    if (byId.size === 0) {
+      const unfiltered = await fetchVoicesPages(apiKey, {}, 3);
+      addItems(unfiltered);
+    }
   } catch (err) {
-    if (params.signal?.aborted || isAbortError(err)) {
-      throw createAbortError();
-    }
+    const status = (err as {httpStatus?: number})?.httpStatus;
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const isNetworkFetchError = /load failed|failed to fetch|networkerror|network request failed/i.test(
-      rawMsg,
-    );
-
-    if (isNetworkFetchError) {
-      // Fresh trycloudflare.com subdomains can take a few seconds to propagate DNS; retry once
-      await new Promise((r) => setTimeout(r, 800));
-      if (params.signal?.aborted) {
-        throw createAbortError();
-      }
-      try {
-        return await executeOnce();
-      } catch (retryErr) {
-        if (params.signal?.aborted || isAbortError(retryErr)) {
-          throw createAbortError();
-        }
-        const inWeChat =
-          typeof navigator !== 'undefined' && /MicroMessenger/i.test(navigator.userAgent);
-        if (inWeChat) {
-          throw new Error(
-            `${params.node.name} 无法连接：检测到你在微信内打开，请点右上角「···」选「在默认浏览器(Safari)中打开」再试！`,
-          );
-        }
-        throw new Error(
-          `${params.node.name} 网络无法直连（常见原因：① 刚开启的免费隧道需等 15 秒生效后点重试；② 手机当前网络拦截了 trycloudflare.com，建议切换 5G/Wi-Fi 或改用 24h 云端节点）`,
-        );
-      }
+    if (status === 401 || status === 403 || /api key|permission|invalid/i.test(rawMsg)) {
+      throw new Error('Gemini API Key 无效或无权限，请核对密钥（需以 AIza 开头）后重试。');
     }
-
-    throw err instanceof Error ? err : new Error(`${params.node.name} 连接失败`);
-  }
-}
-
-export interface NodeHealthResult {
-  ok: boolean;
-  latencyMs: number;
-  engineLabel: string;
-  message: string;
-}
-
-export async function probeBackendNodeHealth(rawEndpoint: string): Promise<NodeHealthResult> {
-  const healthUrl = resolveBackendHealthUrl(rawEndpoint);
-  if (!healthUrl) {
-    return {ok: false, latencyMs: 0, engineLabel: '', message: '尚未填写节点地址'};
+    throw new Error(`加载官方语音库失败：${rawMsg}`);
   }
 
-  const timed = createTimedSignal(undefined, 4000);
-  const t0 = performance.now();
-  try {
-    const res = await fetch(healthUrl, {
-      method: 'GET',
-      signal: timed.signal,
-    });
-    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-    if (!res.ok) {
-      return {
-        ok: false,
-        latencyMs,
-        engineLabel: '',
-        message: `HTTP ${res.status}`,
-      };
-    }
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      engine?: string;
-      gpuReady?: boolean;
-      name?: string;
-    };
-    const gpuTag = data.gpuReady ? ' · 显卡模型已就绪' : '';
-    const engineLabel = (data.engine || 'edge-v2') + gpuTag;
-    return {
-      ok: data.ok !== false,
-      latencyMs,
-      engineLabel,
-      message: `在线 · ${latencyMs}ms`,
-    };
-  } catch {
-    return {
-      ok: false,
-      latencyMs: Math.round(performance.now() - t0),
-      engineLabel: '',
-      message: timed.didTimeout() ? '连接超时（电脑未开机或隧道已关）' : '无法连接（请检查 https 地址）',
-    };
-  } finally {
-    timed.cleanup();
-  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const aZh = isChineseMandarinVoice(a) ? 0 : 1;
+    const bZh = isChineseMandarinVoice(b) ? 0 : 1;
+    if (aZh !== bZh) return aZh - bZh;
+    return a.displayName.localeCompare(b.displayName, 'zh-CN');
+  });
 }
 
 // ============================================================================
-// Optional Local-Only Gemini Direct TTS (Key stays 100% in browser localStorage)
+// Mode 1: Fastest Free Gemini Direct TTS (with Multi-Model Quota Rotation)
 // ============================================================================
 
-const MODEL_RESOLUTION_TTL_MS = 10 * 60 * 1000;
+const MODEL_404_TTL_MS = 10 * 60 * 1000;
+const MODEL_429_ROTATION_TTL_MS = 65 * 1000;
 const resolvedModelCache = new Map<string, {model: GeminiTtsModel; expiresAt: number}>();
 
 export function resetGeminiModelResolutionCache(): void {
@@ -455,17 +387,23 @@ export function resetGeminiModelResolutionCache(): void {
 }
 
 function isGemini38Model(model: GeminiTtsModel): boolean {
-  return model === 'gemini-3.8-flash-tts' || model === 'gemini-3.8-flash-lite-tts';
+  return model === 'gemini-3.8-flash-lite-tts' || model === 'gemini-3.8-flash-tts';
 }
 
+/**
+ * Fallback chain prioritizes fast, high-quota free models:
+ * - If primary is 3.8-flash-lite-tts -> tries 2.5-flash-preview-tts (separate RPM bucket!) -> 3.8-flash-tts
+ * - If primary is 3.8-flash-tts -> tries 3.8-flash-lite-tts -> 2.5-flash-preview-tts
+ * - If primary is 2.5-flash-preview-tts -> tries 3.8-flash-lite-tts -> 3.8-flash-tts
+ */
 function getModelFallbackChain(primary: GeminiTtsModel): GeminiTtsModel[] {
   if (primary === 'gemini-3.8-flash-lite-tts') {
-    return ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'];
+    return ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts'];
   }
   if (primary === 'gemini-3.8-flash-tts') {
     return ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
   }
-  return ['gemini-3.8-flash-lite-tts'];
+  return ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
 }
 
 function buildPitchDescriptor(pitchOffset: number): string {
@@ -476,12 +414,45 @@ function buildPitchDescriptor(pitchOffset: number): string {
   return '';
 }
 
+function buildVoiceConfig(voiceNameOrId: string, useDirectVoiceField = false) {
+  if (
+    useDirectVoiceField ||
+    voiceNameOrId.startsWith('voice_') ||
+    voiceNameOrId.startsWith('voicekey_')
+  ) {
+    return {voice: voiceNameOrId};
+  }
+  return {
+    prebuiltVoiceConfig: {
+      voiceName: voiceNameOrId,
+    },
+  };
+}
+
+function parseRetryAfterMs(message: string, headerVal: string | null): number {
+  if (headerVal) {
+    const sec = Number(headerVal);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(45_000, Math.max(4_000, Math.ceil(sec * 1000)));
+    }
+  }
+  const match = message.match(/retry in\s+([\d.]+)\s*s/i);
+  if (match) {
+    const sec = Number(match[1]);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(45_000, Math.max(4_000, Math.ceil(sec * 1000) + 500));
+    }
+  }
+  return 12_000;
+}
+
 async function requestGeminiModel(params: {
   apiKey: string;
   model: GeminiTtsModel;
   prebuiltVoice: string;
   spokenText: string;
   style: string;
+  useDirectVoiceField?: boolean;
   signal?: AbortSignal;
 }): Promise<Blob> {
   if (params.signal?.aborted) {
@@ -513,11 +484,7 @@ async function requestGeminiModel(params: {
     generationConfig: {
       responseModalities: ['AUDIO'],
       speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: {
-            voiceName: params.prebuiltVoice,
-          },
-        },
+        voiceConfig: buildVoiceConfig(params.prebuiltVoice, params.useDirectVoiceField),
       },
     },
   };
@@ -534,7 +501,7 @@ async function requestGeminiModel(params: {
     if (params.signal?.aborted || isAbortError(err)) {
       throw createAbortError();
     }
-    throw new Error('无法直连 Google Gemini 接口，请检查网络或切换至云端/电脑后端');
+    throw new Error('无法连接 Google Gemini 接口，请检查手机当前网络后重试。');
   }
 
   const data = (await res.json().catch(() => null)) as {
@@ -546,15 +513,18 @@ async function requestGeminiModel(params: {
 
   if (!res.ok) {
     const apiMsg = data?.error?.message ?? `HTTP ${res.status}`;
-    const err = new Error(apiMsg) as Error & {httpStatus?: number};
+    const err = new Error(apiMsg) as Error & {httpStatus?: number; retryAfterMs?: number};
     err.httpStatus = res.status;
+    if (res.status === 429) {
+      err.retryAfterMs = parseRetryAfterMs(apiMsg, res.headers.get('retry-after'));
+    }
     throw err;
   }
 
   const parts = data?.candidates?.[0]?.content?.parts ?? [];
   const audioPart = parts.find((p) => p.inlineData?.data);
   if (!audioPart?.inlineData?.data) {
-    throw new Error('Gemini 未返回音频数据');
+    throw new Error('Gemini 未返回音频数据，请点击重试');
   }
 
   return base64AudioToWavBlob(audioPart.inlineData.data, audioPart.inlineData.mimeType);
@@ -562,10 +532,10 @@ async function requestGeminiModel(params: {
 
 export async function synthesizeGeminiDirect(params: {
   text: string;
-  voiceId: string;
   pitchOffset: number;
   scriptMode: boolean;
   geminiDirect: GeminiDirectConfig;
+  overrideVoiceId?: string;
   signal?: AbortSignal;
 }): Promise<Blob> {
   if (params.signal?.aborted) {
@@ -574,13 +544,12 @@ export async function synthesizeGeminiDirect(params: {
 
   const apiKey = params.geminiDirect.apiKey.trim();
   if (!apiKey) {
-    throw new MissingEngineConfigError();
+    throw new MissingEngineConfigError('gemini');
   }
 
-  const voice = getVoiceById(params.voiceId);
+  const voiceIdToUse = (params.overrideVoiceId || params.geminiDirect.prebuiltVoice || 'Leda').trim();
   let finalText = params.text.trim();
-  const baseStyle =
-    params.geminiDirect.stylePrompt.trim() || voice.stylePrompt || DEFAULT_GEMINI_STYLE_PROMPT;
+  const baseStyle = params.geminiDirect.stylePrompt.trim() || DEFAULT_GEMINI_STYLE_PROMPT;
   const styleParts: string[] = [baseStyle];
 
   const pitchHint = buildPitchDescriptor(params.pitchOffset);
@@ -616,7 +585,7 @@ export async function synthesizeGeminiDirect(params: {
     const blob = await requestGeminiModel({
       apiKey,
       model: primaryModel,
-      prebuiltVoice: voice.geminiVoice,
+      prebuiltVoice: voiceIdToUse,
       spokenText: finalText,
       style,
       signal: params.signal,
@@ -632,24 +601,46 @@ export async function synthesizeGeminiDirect(params: {
     const status = (err as {httpStatus?: number})?.httpStatus;
     const rawMsg = err instanceof Error ? err.message : String(err);
 
-    // On 404 or 429 on primary model, try fallback model (e.g. 3.8-flash -> 3.8-flash-lite has separate quota!)
-    if (status === 404 || status === 400 || status === 429) {
+    // Retry custom Extended Voice Library ID with direct `voice` field if prebuiltVoiceConfig rejected it
+    if (status === 400 && !BUILTIN_FEMALE_VOICE_IDS.has(voiceIdToUse)) {
+      try {
+        const blob = await requestGeminiModel({
+          apiKey,
+          model: primaryModel,
+          prebuiltVoice: voiceIdToUse,
+          spokenText: finalText,
+          style,
+          useDirectVoiceField: true,
+          signal: params.signal,
+        });
+        recordTtsNetworkRequest(performance.now() - t0);
+        return blob;
+      } catch (retryErr) {
+        if (params.signal?.aborted || isAbortError(retryErr)) {
+          throw createAbortError();
+        }
+        lastErr = retryErr;
+      }
+    }
+
+    // Rotate across alternate free Gemini TTS models on 404, 400, OR 429 (separate per-model quota buckets!)
+    const canFallbackVoice = BUILTIN_FEMALE_VOICE_IDS.has(voiceIdToUse);
+    if (status === 404 || status === 400 || (status === 429 && canFallbackVoice)) {
       for (const fallbackModel of fallbackChain) {
         try {
           const blob = await requestGeminiModel({
             apiKey,
             model: fallbackModel,
-            prebuiltVoice: voice.geminiVoice,
+            prebuiltVoice: voiceIdToUse,
             spokenText: finalText,
             style,
             signal: params.signal,
           });
-          if (status === 404 || status === 429) {
-            resolvedModelCache.set(resolutionKey, {
-              model: fallbackModel,
-              expiresAt: Date.now() + MODEL_RESOLUTION_TTL_MS,
-            });
-          }
+          resolvedModelCache.set(resolutionKey, {
+            model: fallbackModel,
+            expiresAt:
+              Date.now() + (status === 429 ? MODEL_429_ROTATION_TTL_MS : MODEL_404_TTL_MS),
+          });
           recordTtsNetworkRequest(performance.now() - t0);
           return blob;
         } catch (fbErr) {
@@ -663,14 +654,123 @@ export async function synthesizeGeminiDirect(params: {
 
     const finalStatus = (lastErr as {httpStatus?: number})?.httpStatus ?? status;
     const finalMsg = lastErr instanceof Error ? lastErr.message : rawMsg;
+    const retryAfterMs = (lastErr as {retryAfterMs?: number})?.retryAfterMs ?? 12_000;
 
     if (finalStatus === 429 || /quota|rate limit|resource_exhausted/i.test(finalMsg)) {
       recordApi429();
-      throw new RateLimitError();
+      throw new RateLimitError(retryAfterMs);
     }
     if (finalStatus === 401 || finalStatus === 403 || /api key|permission|invalid/i.test(finalMsg)) {
-      throw new Error('本地 Gemini API Key 无效或无权限，请在设置中核对');
+      throw new Error('Gemini API Key 无效或无权限，请在「设置 → 语音引擎」核对 Key（需以 AIza 开头）。');
     }
-    throw new Error(`Gemini 合成失败：${finalMsg}`);
+    throw new Error(`Gemini TTS 合成失败：${finalMsg}`);
   }
+}
+
+// ============================================================================
+// Mode 2: Custom Local GPT-SoVITS TTS Interface
+// ============================================================================
+
+export function resolveGptSovitsUrl(rawEndpoint: string): string {
+  const trimmed = rawEndpoint.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/tts';
+      return parsed.toString();
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+export async function synthesizeGptSovits(params: {
+  text: string;
+  scriptMode: boolean;
+  config: CustomLocalTtsConfig;
+  signal?: AbortSignal;
+}): Promise<Blob> {
+  if (params.signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const targetUrl = resolveGptSovitsUrl(params.config.endpointUrl);
+  if (!targetUrl) {
+    throw new MissingEngineConfigError('gptsovits');
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    targetUrl.startsWith('http://') &&
+    !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(targetUrl)
+  ) {
+    throw new Error(
+      'Safari 不允许从 HTTPS 网页直接请求 http:// 局域网地址，请使用 Tailscale HTTPS 或穿透后的 https:// 地址。',
+    );
+  }
+
+  let cleanText = params.text.trim();
+  if (params.scriptMode) {
+    const parsed = parseScreenplayParagraph(cleanText);
+    if (parsed.hasCues) {
+      cleanText = parsed.spokenText
+        .replace(/<(breath|laugh|gasp)>/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+    }
+  }
+
+  if (!cleanText) {
+    throw new Error('当前段落没有可朗读的台词正文。');
+  }
+
+  const payload: Record<string, unknown> = {
+    text: cleanText,
+    text_lang: params.config.textLang || 'zh',
+    ref_audio_path: params.config.refAudioPath.trim(),
+    prompt_text: params.config.promptText.trim(),
+    prompt_lang: params.config.promptLang || 'zh',
+    media_type: 'wav',
+    streaming_mode: false,
+  };
+
+  const t0 = performance.now();
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+      signal: params.signal,
+    });
+  } catch (err) {
+    if (params.signal?.aborted || isAbortError(err)) {
+      throw createAbortError();
+    }
+    throw new Error(
+      '无法连接本地 GPT-SoVITS 接口：请确认电脑端 API 已启动、使用 https:// 地址（如 Tailscale）且开启了 CORS 跨域。',
+    );
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(
+      `GPT-SoVITS 返回错误 (${res.status})：${errText.slice(0, 100) || '请检查参考音频路径与接口参数'}`,
+    );
+  }
+
+  const rawBlob = await res.blob();
+  if (!rawBlob.size) {
+    throw new Error('GPT-SoVITS 返回了空音频，请检查服务端日志。');
+  }
+
+  recordTtsNetworkRequest(performance.now() - t0);
+
+  if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
+    return new Blob([rawBlob], {type: 'audio/wav'});
+  }
+  return rawBlob;
 }

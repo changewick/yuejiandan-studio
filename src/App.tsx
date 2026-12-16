@@ -9,7 +9,6 @@ import React, {
 import {
   AlertCircle,
   BookOpen,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ExternalLink,
@@ -34,12 +33,11 @@ import {ImportSheet} from './components/ImportSheet';
 import {ParagraphItem} from './components/ParagraphItem';
 import {SettingsSheet, type SettingsTab} from './components/SettingsSheet';
 import {VoiceSheet} from './components/VoiceSheet';
-import {EYE_CARE_THEMES, getVoiceById, READER_FONTS} from './data/voices';
-import {useAudioReader} from './hooks/useAudioReader';
-import type {ActiveRouteMode, BookDocument, ReaderSettings} from './types/reader';
+import {EYE_CARE_THEMES, READER_FONTS} from './data/voices';
+import {isEngineConfigured, useAudioReader} from './hooks/useAudioReader';
+import type {BookDocument, ReaderSettings} from './types/reader';
 import {PERF_ENABLED, recordDomParagraphCount} from './utils/perfMonitor';
 import {
-  consumeUrlNodeBinding,
   flushPendingLegacyMigration,
   hydrateBookParagraphs,
   loadActiveBookId,
@@ -52,7 +50,6 @@ import {
   saveSettings,
 } from './utils/storage';
 import {estimateListeningMinutes} from './utils/textParser';
-import {hasAnyConfiguredRoute} from './utils/ttsBackendRouter';
 
 const WINDOW_MAX_SIZE = 66;
 const WINDOW_HALF = 33;
@@ -71,21 +68,6 @@ function computeCenteredWindow(centerIndex: number, total: number): {start: numb
   return {start, end: Math.min(total, start + WINDOW_MAX_SIZE)};
 }
 
-function getConfiguredRouteSummary(
-  settings: ReaderSettings,
-  liveLabel: string | null,
-): string {
-  if (liveLabel) return liveLabel;
-  const routeNames: Record<ActiveRouteMode, string> = {
-    auto: '智能接力',
-    pc1: settings.backends.pc1.name || '电脑 1',
-    pc2: settings.backends.pc2.name || '电脑 2',
-    cloud: settings.backends.cloud.name || '24h 云端',
-    gemini: 'Gemini 本地',
-  };
-  return routeNames[settings.activeRoute] ?? '智能接力';
-}
-
 export default function App() {
   const [books, setBooks] = useState<BookDocument[]>(() => loadBooks());
   const [activeBookId, setActiveBookId] = useState<string>(() => loadActiveBookId(books));
@@ -95,10 +77,9 @@ export default function App() {
   const [shelfOpen, setShelfOpen] = useState(false);
   const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('nodes');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('engine');
   const [importSheetOpen, setImportSheetOpen] = useState(false);
 
-  const [qrBindToast, setQrBindToast] = useState<string | null>(null);
   const [isHydratingBook, setIsHydratingBook] = useState(false);
   const [isInIframe] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -120,23 +101,8 @@ export default function App() {
   const saveMetaTimerRef = useRef<number | null>(null);
   const saveSettingsTimerRef = useRef<number | null>(null);
 
-  // Flush any one-time legacy localStorage -> IndexedDB book body migration
   useEffect(() => {
     void flushPendingLegacyMigration();
-  }, []);
-
-  // Consume QR code 1-scan auto-binding (?bindSlot=pc1|pc2|cloud&url=https://...)
-  useEffect(() => {
-    const bound = consumeUrlNodeBinding(settings);
-    if (bound) {
-      setSettings(bound.nextSettings);
-      setQrBindToast(bound.boundMessage);
-      const timer = window.setTimeout(() => setQrBindToast(null), 6500);
-      return () => window.clearTimeout(timer);
-    }
-    return undefined;
-    // Run once on initial mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const activeBook = useMemo(
@@ -174,7 +140,7 @@ export default function App() {
     };
   }, [activeBook]);
 
-  // Apply eye-care theme & native reader typography tokens to document root
+  // Apply eye-care theme & native reader typography tokens
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute('data-theme', settings.theme);
@@ -197,7 +163,7 @@ export default function App() {
     }
   }, [settings.theme, settings.font, settings.fontSize, settings.lineHeight]);
 
-  // Debounced lightweight metadata persistence (never serializes 50,000-char body!)
+  // Debounced lightweight metadata persistence
   useEffect(() => {
     if (saveMetaTimerRef.current !== null) {
       window.clearTimeout(saveMetaTimerRef.current);
@@ -228,7 +194,6 @@ export default function App() {
     });
   }, []);
 
-  // Record passive user touch/wheel gestures so auto-scroll politely yields for 4s
   useEffect(() => {
     const markTouch = () => {
       lastUserTouchAtRef.current = Date.now();
@@ -268,7 +233,6 @@ export default function App() {
     computeCenteredWindow(activeBook.lastParagraphIndex ?? 0, totalParagraphs),
   );
 
-  // Re-center window whenever book switches or hydration finishes
   useEffect(() => {
     setWindowRange(
       computeCenteredWindow(activeBook.lastParagraphIndex ?? 0, activeBook.paragraphs.length),
@@ -299,7 +263,6 @@ export default function App() {
     }
   }, [windowRange.start, windowRange.end]);
 
-  // Keep active paragraph inside the bounded 66-item sliding window & auto-scroll smoothly
   useEffect(() => {
     if (totalParagraphs === 0) return;
     const idx = audio.activeParagraph;
@@ -385,7 +348,10 @@ export default function App() {
 
   const handleInlinePlayToggle = useCallback(
     (index: number) => {
-      if (audio.activeParagraph === index && (audio.status === 'playing' || audio.status === 'loading')) {
+      if (
+        audio.activeParagraph === index &&
+        (audio.status === 'playing' || audio.status === 'loading')
+      ) {
         audio.togglePlayPause();
       } else {
         audio.unlockAudioForIOS();
@@ -421,15 +387,12 @@ export default function App() {
     [activeBook.id],
   );
 
-  const handleSelectBook = useCallback(
-    (bookId: string) => {
-      setActiveBookId(bookId);
-      saveActiveBookId(bookId);
-      setShelfOpen(false);
-      window.scrollTo({top: 0});
-    },
-    [],
-  );
+  const handleSelectBook = useCallback((bookId: string) => {
+    setActiveBookId(bookId);
+    saveActiveBookId(bookId);
+    setShelfOpen(false);
+    window.scrollTo({top: 0});
+  }, []);
 
   const handleJumpToBookmark = useCallback(
     (paragraphIndex: number) => {
@@ -491,15 +454,28 @@ export default function App() {
     [audio, settings.scriptMode, updateSettings],
   );
 
-  const openNodeSettings = useCallback(() => {
+  const openEngineSettings = useCallback(() => {
     setVoiceSheetOpen(false);
-    setSettingsInitialTab('nodes');
+    setSettingsInitialTab('engine');
     setSettingsOpen(true);
   }, []);
 
-  const currentVoice = useMemo(() => getVoiceById(settings.voiceId), [settings.voiceId]);
-  const routeConfigured = hasAnyConfiguredRoute(settings);
-  const routeSummaryLabel = getConfiguredRouteSummary(settings, audio.activeNodeLabel);
+  const engineConfigured = isEngineConfigured(settings);
+  const currentVoiceTitle =
+    settings.ttsMode === 'gptsovits'
+      ? '本地 GPT-SoVITS'
+      : settings.geminiDirect.voiceDisplayName || settings.geminiDirect.prebuiltVoice;
+  const currentEngineSub =
+    settings.ttsMode === 'gptsovits'
+      ? engineConfigured
+        ? '本地专属克隆模型'
+        : '点此配置本地接口'
+      : engineConfigured
+        ? settings.geminiDirect.model === 'gemini-3.8-flash-lite-tts'
+          ? 'Gemini 3.8 Lite · 极速免费'
+          : 'Gemini 免费直连'
+        : '点此填免费 Gemini Key';
+
   const displayTotalParagraphs = activeBook.paragraphCount ?? totalParagraphs;
   const progressPercent =
     displayTotalParagraphs > 0
@@ -517,7 +493,7 @@ export default function App() {
     >
       <OfflineIndicator />
 
-      {/* Top Navigation Bar (hidden in Pure Mode) */}
+      {/* Top Navigation Bar */}
       {!pureMode ? (
         <header
           className="pt-safe sticky top-0 z-30"
@@ -563,7 +539,6 @@ export default function App() {
                 type="button"
                 onClick={() => setPureMode(true)}
                 aria-label="进入沉浸阅读"
-                title="隐藏工具栏"
                 className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl active:opacity-80"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
@@ -576,10 +551,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setSettingsInitialTab('nodes');
+                  setSettingsInitialTab('engine');
                   setSettingsOpen(true);
                 }}
-                aria-label="节点与设置"
+                aria-label="设置"
                 className="relative flex min-h-[40px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium active:opacity-80"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
@@ -587,11 +562,11 @@ export default function App() {
                 }}
               >
                 <Settings2 className="h-4 w-4" style={{color: 'var(--accent)'}} />
-                <span className="hidden sm:inline">节点</span>
+                <span className="hidden sm:inline">设置</span>
                 <span
                   className="h-2 w-2 rounded-full"
                   style={{
-                    backgroundColor: routeConfigured ? '#1f9d55' : '#d97706',
+                    backgroundColor: engineConfigured ? '#1f9d55' : '#d97706',
                   }}
                 />
               </button>
@@ -615,46 +590,25 @@ export default function App() {
         </button>
       )}
 
-      {/* Floating Toasts: QR Binding Confirmation & Automatic Failover Notice */}
-      {(qrBindToast || audio.failoverNotice) && (
-        <div className="pointer-events-none fixed top-16 right-0 left-0 z-40 mx-auto flex max-w-md flex-col gap-2 px-4">
-          {qrBindToast && (
-            <div
-              className="pointer-events-auto flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium shadow-lg"
-              style={{
-                backgroundColor: '#176b3a',
-                color: '#ffffff',
-              }}
-            >
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>{qrBindToast}</span>
-              </div>
-              <button type="button" onClick={() => setQrBindToast(null)} aria-label="关闭提示">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-
-          {audio.failoverNotice && (
-            <div
-              className="pointer-events-auto flex items-center gap-2 rounded-2xl px-3.5 py-2 text-xs font-medium shadow-md"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                color: 'var(--text-primary)',
-                border: '1px solid var(--accent)',
-              }}
-            >
-              <Zap className="h-3.5 w-3.5 shrink-0" style={{color: 'var(--accent)'}} />
-              <span>{audio.failoverNotice}</span>
-            </div>
-          )}
+      {/* Calm Auto-Buffer Toast when Gemini Free Tier paces RPM on long texts */}
+      {audio.rateLimitNotice && (
+        <div className="pointer-events-none fixed top-16 right-0 left-0 z-40 mx-auto max-w-md px-4">
+          <div
+            className="pointer-events-auto flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium shadow-md"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-primary)',
+              border: '1px solid var(--accent)',
+            }}
+          >
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" style={{color: 'var(--accent)'}} />
+            <span>{audio.rateLimitNotice}</span>
+          </div>
         </div>
       )}
 
       {/* Main Reading Canvas */}
       <main className="mx-auto max-w-2xl px-3.5 pt-4 pb-36 sm:px-6">
-        {/* WeChat in-app WebView warning */}
         {isWeChatBrowser && (
           <div
             className="mb-3 rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed"
@@ -664,12 +618,10 @@ export default function App() {
               border: '1px solid #F59E0B',
             }}
           >
-            <strong>⚠️ 检测到当前在微信内打开：</strong>微信内置浏览器容易拦截语音节点连接且无法添加到桌面。请点右上角{' '}
-            <strong>「···」➔「在默认浏览器 (Safari) 中打开」</strong>，再用 iPhone 自带相机扫码绑定！
+            <strong>提示：</strong>当前在微信内打开，建议点右上角 <strong>「···」➔「在默认浏览器 (Safari) 中打开」</strong>，速度更快且可添加到手机主屏幕。
           </div>
         )}
 
-        {/* AI Studio / iframe escape hint */}
         {isInIframe && !dismissedIframeBanner && (
           <div
             className="mb-3 flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs"
@@ -679,7 +631,7 @@ export default function App() {
             }}
           >
             <span style={{color: 'var(--text-secondary)'}}>
-              当前在预览框内运行，建议在 Safari 打开独立全屏极速版（可添加到主屏幕）
+              建议在 Safari 打开独立全屏极速版（可添加到主屏幕）
             </span>
             <div className="flex shrink-0 items-center gap-1.5">
               <a
@@ -707,10 +659,9 @@ export default function App() {
           </div>
         )}
 
-        {/* First-time Zero-Config Onboarding Card */}
-        {!routeConfigured && (
+        {!engineConfigured && (
           <div
-            onClick={openNodeSettings}
+            onClick={openEngineSettings}
             className="mb-4 flex cursor-pointer items-center justify-between gap-3 rounded-2xl p-3.5 active:scale-[0.99]"
             style={{
               backgroundColor: 'var(--bg-highlight)',
@@ -720,10 +671,14 @@ export default function App() {
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <Zap className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                <span>一步开启无限长文畅读（双电脑扫码 / 24h 免费云端）</span>
+                <span>
+                  {settings.ttsMode === 'gptsovits'
+                    ? '尚未填写本地 GPT-SoVITS 接口地址'
+                    : '一步填入免费 Gemini API Key 即可极速听书'}
+                </span>
               </div>
               <p className="mt-0.5 text-[11px]" style={{color: 'var(--text-secondary)'}}>
-                电脑双击一键启动包扫码即连，或填入 24h 云端地址，从此告别断线与限流
+                默认启用最快的 Gemini 3.8 Flash-Lite 免费模型，也随时可切回本地 GPT-SoVITS 接口
               </p>
             </div>
             <span
@@ -733,12 +688,11 @@ export default function App() {
                 color: 'var(--accent-fg)',
               }}
             >
-              去绑定
+              去配置
             </span>
           </div>
         )}
 
-        {/* Audio Error Banner with 1-tap jump to Node Settings */}
         {audio.error && (
           <div
             className="mb-4 flex items-start justify-between gap-2.5 rounded-2xl p-3.5 text-xs"
@@ -754,14 +708,14 @@ export default function App() {
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={openNodeSettings}
+                    onClick={openEngineSettings}
                     className="rounded-lg px-2.5 py-1 font-semibold"
                     style={{
                       backgroundColor: 'var(--accent)',
                       color: 'var(--accent-fg)',
                     }}
                   >
-                    检查电脑 / 24h 云端节点
+                    语音引擎设置
                   </button>
                   <button
                     type="button"
@@ -783,7 +737,7 @@ export default function App() {
             <button
               type="button"
               onClick={audio.clearError}
-              aria-label="关闭错误提示"
+              aria-label="关闭提示"
               style={{color: 'var(--text-muted)'}}
             >
               <X className="h-4 w-4" />
@@ -806,7 +760,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Hydrating spinner for large IndexedDB books */}
         {isHydratingBook && totalParagraphs === 0 ? (
           <div
             className="flex items-center justify-center gap-2 py-16 text-xs"
@@ -817,7 +770,6 @@ export default function App() {
           </div>
         ) : (
           <div className="space-y-1.5">
-            {/* Upper sliding-window control when scrolled deep into a 50,000-char book */}
             {windowRange.start > 0 && (
               <div className="py-2 text-center">
                 <button
@@ -831,7 +783,7 @@ export default function App() {
                   }}
                 >
                   <ChevronUp className="h-3.5 w-3.5" />
-                  <span>查看前文（已隐藏前 {windowRange.start} 段以保持手机 60 帧流畅）</span>
+                  <span>查看前文（已折叠前 {windowRange.start} 段保持流畅）</span>
                 </button>
               </div>
             )}
@@ -860,7 +812,6 @@ export default function App() {
               );
             })}
 
-            {/* Lower sliding-window control */}
             {windowRange.end < totalParagraphs && (
               <div className="py-3 text-center">
                 <button
@@ -893,7 +844,6 @@ export default function App() {
               boxShadow: 'var(--shadow-soft)',
             }}
           >
-            {/* Left: Voice & Active Node Switcher Pill */}
             <button
               type="button"
               onClick={() => setVoiceSheetOpen(true)}
@@ -929,7 +879,7 @@ export default function App() {
 
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
-                  <span className="truncate text-xs font-semibold">{currentVoice.name}</span>
+                  <span className="truncate text-xs font-semibold">{currentVoiceTitle}</span>
                   <span
                     className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium"
                     style={{
@@ -941,12 +891,11 @@ export default function App() {
                   </span>
                 </div>
                 <div className="truncate text-[10px]" style={{color: 'var(--text-muted)'}}>
-                  {routeConfigured ? `通道：${routeSummaryLabel}` : '点此切换音色 / 绑定电脑'}
+                  {currentEngineSub}
                 </div>
               </div>
             </button>
 
-            {/* Right: Transport Controls */}
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
@@ -999,7 +948,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Bookshelf Bottom Sheet */}
       <BottomSheet
         open={shelfOpen}
         title="我的书架与书签"
@@ -1020,30 +968,28 @@ export default function App() {
         />
       </BottomSheet>
 
-      {/* Voice & 1-Tap Route Quick Switcher Sheet */}
       <VoiceSheet
         open={voiceSheetOpen}
         settings={settings}
         previewingVoiceId={audio.previewingVoiceId}
-        activeNodeLabel={audio.activeNodeLabel}
         onUpdate={updateSettings}
         onPreviewVoice={(vId) => void audio.previewVoice(vId)}
-        onOpenNodeSettings={openNodeSettings}
+        onOpenEngineSettings={openEngineSettings}
         onClose={() => setVoiceSheetOpen(false)}
       />
 
-      {/* Multi-Backend Nodes, Appearance & App Settings Sheet */}
       <SettingsSheet
         open={settingsOpen}
         initialTab={settingsInitialTab}
         settings={settings}
         sleepMinutesRemaining={audio.sleepMinutesRemaining}
+        previewingVoiceId={audio.previewingVoiceId}
         onUpdate={updateSettings}
+        onPreviewVoice={(vId) => void audio.previewVoice(vId)}
         onSetSleepTimer={audio.setSleepTimer}
         onClose={() => setSettingsOpen(false)}
       />
 
-      {/* Fast Uncontrolled Long-Text Import Sheet */}
       <ImportSheet
         open={importSheetOpen}
         onUnlockAudio={audio.unlockAudioForIOS}
