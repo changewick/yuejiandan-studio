@@ -1,0 +1,9 @@
+{
+  "pcName": "我的4060主力电脑",
+  "gptSovitsUrl": "http://127.0.0.1:9880/tts",
+  "gptSovitsRefAudioPath": "D:/GPT-SoVITS/ref/jok_female.wav",
+  "gptSovitsPromptText": "这里填参考音频对应的那句中文台词",
+  "gptSovitsPromptLang": "zh",
+  "gptSovitsTextLang": "zh",
+  "kokoroUrl": "http://127.0.0.1:8880/v1/audio/speech"
+}
