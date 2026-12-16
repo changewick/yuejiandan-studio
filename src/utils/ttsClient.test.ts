@@ -1,26 +1,50 @@
 import {afterEach, describe, expect, it} from 'bun:test';
-import {DEFAULT_GEMINI_STYLE_PROMPT, GEMINI_PREBUILT_VOICES} from '../data/voices';
+import {DEFAULT_GEMINI_STYLE_PROMPT, VOICE_PROFILES} from '../data/voices';
 import {
   base64AudioToWavBlob,
-  fetchGeminiVoiceLibrary,
   isAbortError,
-  isChineseMandarinVoice,
+  probeBackendNodeHealth,
+  resetGeminiModelResolutionCache,
+  resolveBackendHealthUrl,
+  resolveBackendTtsUrl,
   synthesizeGeminiDirect,
+  synthesizeViaBackendNode,
 } from './ttsClient';
 
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  resetGeminiModelResolutionCache();
 });
 
-describe('voices catalog defaults', () => {
-  it('prioritizes young/natural female voices without Cantonese defaults', () => {
-    const top5 = GEMINI_PREBUILT_VOICES.slice(0, 5).map((v) => v.id);
-    expect(top5).toEqual(['Leda', 'Zephyr', 'Aoede', 'Callirrhoe', 'Kore']);
-    const allText = JSON.stringify(GEMINI_PREBUILT_VOICES);
-    expect(allText).not.toContain('粤语');
-    expect(allText).not.toContain('cantonese');
+describe('VOICE_PROFILES catalog', () => {
+  it('provides unified Mandarin female voices first and maps Edge/Gemini/Kokoro IDs', () => {
+    expect(VOICE_PROFILES.length).toBeGreaterThanOrEqual(5);
+    expect(VOICE_PROFILES[0].id).toBe('qingyun-xiaoxiao');
+    expect(VOICE_PROFILES[0].dialect).toBe('mandarin');
+    for (const v of VOICE_PROFILES) {
+      expect(v.edgeVoice.length).toBeGreaterThan(0);
+      expect(v.geminiVoice.length).toBeGreaterThan(0);
+      expect(v.kokoroVoice.length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe('backend URL resolution', () => {
+  it('appends /tts for bare tunnel/worker origins and preserves explicit paths', () => {
+    expect(resolveBackendTtsUrl('https://demo.trycloudflare.com')).toBe(
+      'https://demo.trycloudflare.com/tts',
+    );
+    expect(resolveBackendTtsUrl('https://qingyun.user.workers.dev/')).toBe(
+      'https://qingyun.user.workers.dev/tts',
+    );
+    expect(resolveBackendTtsUrl('https://demo.trycloudflare.com/v1/audio/speech')).toBe(
+      'https://demo.trycloudflare.com/v1/audio/speech',
+    );
+    expect(resolveBackendHealthUrl('https://demo.trycloudflare.com/tts')).toBe(
+      'https://demo.trycloudflare.com/health',
+    );
   });
 });
 
@@ -37,7 +61,7 @@ describe('base64AudioToWavBlob', () => {
     expect(String.fromCharCode(...bytes.slice(8, 12))).toBe('WAVE');
   });
 
-  it('passes through complete WAV payload without double-wrapping', async () => {
+  it('passes through complete WAV payload without double-wrapping', () => {
     const header = new Uint8Array(44);
     header.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
     header.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
@@ -49,83 +73,53 @@ describe('base64AudioToWavBlob', () => {
   });
 });
 
-describe('isChineseMandarinVoice', () => {
-  it('matches Mandarin/Chinese tags and excludes Cantonese-only tags', () => {
-    expect(
-      isChineseMandarinVoice({
-        id: 'cmn-cn-female-1',
-        displayName: 'Xiaoyu',
-        gender: 'female',
-        languageCode: 'zh-CN',
-        regionCode: 'CN',
-        accent: 'Mandarin',
-        persona: 'Warm',
-        pitch: 'medium',
-        context: 'Audiobook',
-        description: 'Natural Mandarin voice',
-        voiceType: 'prebuilt',
-      }),
-    ).toBe(true);
+describe('synthesizeViaBackendNode & probeBackendNodeHealth', () => {
+  it('sends Edge voice + engine preference to PC/Cloud backend and returns MP3 blob', async () => {
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> | null = null;
 
-    expect(
-      isChineseMandarinVoice({
-        id: 'yue-hk-female-1',
-        displayName: 'Cantonese Girl',
-        gender: 'female',
-        languageCode: 'zh-HK',
-        regionCode: 'HK',
-        accent: 'Cantonese',
-        persona: 'Warm',
-        pitch: 'medium',
-        context: '',
-        description: 'Hong Kong Cantonese',
-        voiceType: 'prebuilt',
-      }),
-    ).toBe(false);
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = typeof input === 'string' ? input : input.toString();
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), {
+        status: 200,
+        headers: {'Content-Type': 'audio/mpeg'},
+      });
+    }) as typeof fetch;
+
+    const blob = await synthesizeViaBackendNode({
+      node: {
+        id: 'pc1',
+        name: '电脑 1（主力机）',
+        endpointUrl: 'https://pc1.trycloudflare.com',
+        preferredEngine: 'auto',
+      },
+      text: '（轻笑）你好呀，今晚我们继续听。',
+      voiceId: 'qingyun-xiaoxiao',
+      pitchOffset: 0,
+      scriptMode: true,
+    });
+
+    expect(capturedUrl).toBe('https://pc1.trycloudflare.com/tts');
+    expect(capturedBody?.voice).toBe('zh-CN-XiaoxiaoNeural');
+    expect(capturedBody?.engine).toBe('auto');
+    expect(String(capturedBody?.text)).not.toContain('轻笑');
+    expect(blob.type).toBe('audio/mpeg');
+    expect(blob.size).toBe(4);
   });
-});
 
-describe('fetchGeminiVoiceLibrary', () => {
-  it('queries GET /v1beta/voices, filters female voices, and prioritizes Chinese voices', async () => {
-    const requestedUrls: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      requestedUrls.push(url);
+  it('probes /health endpoint and reports latency + GPU readiness', async () => {
+    globalThis.fetch = (async () => {
       return new Response(
-        JSON.stringify({
-          voices: [
-            {
-              id: 'en-male-1',
-              display_name: 'Marcus',
-              gender: 'male',
-              language_code: 'en-US',
-            },
-            {
-              id: 'Callirrhoe',
-              display_name: 'Callirrhoe',
-              gender: 'female',
-              language_code: 'en-US',
-              description: 'Easy-going',
-            },
-            {
-              id: 'zh-warm-1',
-              display_name: 'Qingyun-CN',
-              gender: 'female',
-              language_codes: ['en-US', 'zh-CN'],
-              description: 'Mandarin storytelling female',
-            },
-          ],
-        }),
+        JSON.stringify({ok: true, engine: 'gpt-sovits+edge-v2', gpuReady: true}),
         {status: 200, headers: {'Content-Type': 'application/json'}},
       );
     }) as typeof fetch;
 
-    const voices = await fetchGeminiVoiceLibrary('AIzaTestKey123');
-    expect(
-      requestedUrls.some((u) => u.startsWith('https://generativelanguage.googleapis.com/v1beta/voices')),
-    ).toBe(true);
-    expect(voices.map((v) => v.id)).toEqual(['zh-warm-1', 'Callirrhoe']);
-    expect(voices[0].languageCode).toBe('zh-CN');
+    const res = await probeBackendNodeHealth('https://pc1.trycloudflare.com');
+    expect(res.ok).toBe(true);
+    expect(res.engineLabel).toContain('显卡模型已就绪');
+    expect(res.latencyMs).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -161,15 +155,13 @@ describe('synthesizeGeminiDirect', () => {
 
     const blob = await synthesizeGeminiDirect({
       text: '今晚的风很轻。',
+      voiceId: 'qingyun-xiaoxiao',
       pitchOffset: 0,
       scriptMode: false,
       geminiDirect: {
         apiKey: 'AIzaTestKey123',
         model: 'gemini-3.8-flash-lite-tts',
-        prebuiltVoice: 'Leda',
-        voiceDisplayName: 'Leda',
         stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
-        favoriteVoices: [],
       },
     });
 
@@ -195,16 +187,14 @@ describe('synthesizeGeminiDirect', () => {
 
     const promise = synthesizeGeminiDirect({
       text: '测试中断试听。',
+      voiceId: 'qingyun-xiaoxiao',
       pitchOffset: 0,
       scriptMode: false,
       signal: controller.signal,
       geminiDirect: {
         apiKey: 'AIzaTestKey123',
         model: 'gemini-3.8-flash-lite-tts',
-        prebuiltVoice: 'Leda',
-        voiceDisplayName: 'Leda',
         stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
-        favoriteVoices: [],
       },
     });
 
@@ -258,15 +248,13 @@ describe('synthesizeGeminiDirect', () => {
 
     const blob = await synthesizeGeminiDirect({
       text: '自动回退测试。',
+      voiceId: 'qingyun-xiaoxiao',
       pitchOffset: 0,
       scriptMode: false,
       geminiDirect: {
         apiKey: 'AIzaTestKey123',
         model: 'gemini-3.8-flash-lite-tts',
-        prebuiltVoice: 'Leda',
-        voiceDisplayName: 'Leda',
         stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
-        favoriteVoices: [],
       },
     });
 

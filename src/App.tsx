@@ -1,9 +1,18 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
-  Bookmark,
+  AlertCircle,
   BookOpen,
+  CheckCircle2,
+  ChevronDown,
   ChevronUp,
-  Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Headphones,
@@ -11,500 +20,358 @@ import {
   Pause,
   Play,
   Plus,
-  RotateCcw,
+  Settings2,
   SkipBack,
   SkipForward,
-  SlidersHorizontal,
+  X,
+  Zap,
 } from 'lucide-react';
 import {BottomSheet} from './components/BottomSheet';
 import {BookshelfPanel} from './components/BookshelfPanel';
+import {DevPerfPanel} from './components/DevPerfPanel';
 import {OfflineIndicator} from './components/IOSInstallModal';
 import {ImportSheet} from './components/ImportSheet';
+import {ParagraphItem} from './components/ParagraphItem';
 import {SettingsSheet, type SettingsTab} from './components/SettingsSheet';
 import {VoiceSheet} from './components/VoiceSheet';
-import {EYE_CARE_THEMES, READER_FONTS} from './data/voices';
-import {type PlaybackStatus, useAudioReader} from './hooks/useAudioReader';
-import type {BookDocument, ReaderSettings} from './types/reader';
-import {parseScreenplayParagraph} from './utils/scriptParser';
+import {EYE_CARE_THEMES, getVoiceById, READER_FONTS} from './data/voices';
+import {useAudioReader} from './hooks/useAudioReader';
+import type {ActiveRouteMode, BookDocument, ReaderSettings} from './types/reader';
+import {PERF_ENABLED, recordDomParagraphCount} from './utils/perfMonitor';
 import {
+  consumeUrlNodeBinding,
+  flushPendingLegacyMigration,
+  hydrateBookParagraphs,
   loadActiveBookId,
   loadBooks,
-  loadProgressMap,
   loadSettings,
+  persistBookContent,
+  removeBookContent,
   saveActiveBookId,
-  saveBooks,
-  saveProgressMap,
+  saveBooksMeta,
   saveSettings,
 } from './utils/storage';
 import {estimateListeningMinutes} from './utils/textParser';
+import {hasAnyConfiguredRoute} from './utils/ttsBackendRouter';
 
-const LONG_BOOK_WINDOW_THRESHOLD = 50;
-const WINDOW_BACKWARD_PAD = 25;
-const WINDOW_FORWARD_PAD = 40;
-const WINDOW_EXPAND_STEP = 40;
+const WINDOW_MAX_SIZE = 66;
+const WINDOW_HALF = 33;
+const WINDOW_SHIFT_STEP = 28;
+const USER_SCROLL_GRACE_MS = 4000;
+const OFFICIAL_STANDALONE_URL = 'https://changewick.github.io/yuejiandan-studio/';
 
-interface ParagraphItemProps {
-  index: number;
-  text: string;
-  totalParagraphs: number;
-  isSelected: boolean;
-  status: PlaybackStatus;
-  isBookmarked: boolean;
-  isExporting: boolean;
-  scriptMode: boolean;
-  showControls: boolean;
-  setRef: (index: number, el: HTMLDivElement | null) => void;
-  onParagraphClick: (index: number) => void;
-  onPlayOrPause: (index: number) => void;
-  onToggleBookmark: (index: number) => void;
-  onExportAudio: () => void;
+function computeCenteredWindow(centerIndex: number, total: number): {start: number; end: number} {
+  if (total <= WINDOW_MAX_SIZE) {
+    return {start: 0, end: total};
+  }
+  const start = Math.max(
+    0,
+    Math.min(centerIndex - WINDOW_HALF, total - WINDOW_MAX_SIZE),
+  );
+  return {start, end: Math.min(total, start + WINDOW_MAX_SIZE)};
 }
 
-const ParagraphItem = React.memo<ParagraphItemProps>(
-  ({
-    index,
-    text,
-    totalParagraphs,
-    isSelected,
-    status,
-    isBookmarked,
-    isExporting,
-    scriptMode,
-    showControls,
-    setRef,
-    onParagraphClick,
-    onPlayOrPause,
-    onToggleBookmark,
-    onExportAudio,
-  }) => {
-    const handleRef = useCallback(
-      (el: HTMLDivElement | null) => {
-        setRef(index, el);
-      },
-      [index, setRef],
-    );
-
-    const parsed = useMemo(
-      () => (scriptMode ? parseScreenplayParagraph(text) : null),
-      [scriptMode, text],
-    );
-
-    const isActivelyReading = isSelected && (status === 'playing' || status === 'loading');
-
-    return (
-      <div
-        ref={handleRef}
-        onClick={() => onParagraphClick(index)}
-        className="reader-paragraph-item group relative cursor-pointer rounded-2xl px-3.5 py-2.5 sm:px-4"
-        style={{
-          backgroundColor: isSelected ? 'var(--bg-highlight)' : 'transparent',
-          border: isSelected
-            ? '1px solid var(--bg-highlight-ring)'
-            : '1px solid transparent',
-        }}
-      >
-        {/* Minimal 1-line micro-bar shown only on the currently selected paragraph */}
-        {isSelected && showControls && (
-          <div
-            className="mb-2 flex items-center justify-between gap-2 text-xs"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onPlayOrPause(index)}
-                className="flex min-h-[30px] items-center gap-1.5 rounded-lg px-2.5 font-medium whitespace-nowrap active:opacity-90"
-                style={{
-                  backgroundColor: 'var(--accent)',
-                  color: 'var(--accent-fg)',
-                }}
-              >
-                {status === 'loading' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : status === 'playing' ? (
-                  <Pause className="h-3.5 w-3.5" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {status === 'loading'
-                    ? '合成中…'
-                    : isActivelyReading
-                      ? '暂停'
-                      : '朗读此段'}
-                </span>
-              </button>
-
-              <span className="tabular-nums text-[11px]" style={{color: 'var(--text-muted)'}}>
-                第 {index + 1} / {totalParagraphs} 段
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => onToggleBookmark(index)}
-                aria-label={isBookmarked ? '取消书签' : '添加书签'}
-                className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg"
-                style={{
-                  color: isBookmarked ? 'var(--accent)' : 'var(--text-muted)',
-                }}
-              >
-                <Bookmark
-                  className="h-3.5 w-3.5"
-                  fill={isBookmarked ? 'currentColor' : 'none'}
-                />
-              </button>
-
-              <button
-                type="button"
-                onClick={onExportAudio}
-                disabled={isExporting}
-                aria-label="下载本段音频"
-                title="下载本段音频"
-                className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg disabled:opacity-40"
-                style={{color: 'var(--text-muted)'}}
-              >
-                {isExporting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Download className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
-        )}
-
-        <p
-          className="reader-prose"
-          style={{
-            color: 'var(--text-primary)',
-            opacity: status === 'playing' && !isSelected ? 0.75 : 1,
-          }}
-        >
-          {parsed && parsed.hasCues
-            ? parsed.segments.map((seg, sIdx) =>
-                seg.isCue ? (
-                  <span
-                    key={sIdx}
-                    className="italic"
-                    style={{
-                      color: 'var(--text-muted)',
-                      fontSize: '0.88em',
-                    }}
-                  >
-                    {seg.text}
-                  </span>
-                ) : (
-                  <React.Fragment key={sIdx}>{seg.text}</React.Fragment>
-                ),
-              )
-            : text}
-        </p>
-      </div>
-    );
-  },
-);
+function getConfiguredRouteSummary(
+  settings: ReaderSettings,
+  liveLabel: string | null,
+): string {
+  if (liveLabel) return liveLabel;
+  const routeNames: Record<ActiveRouteMode, string> = {
+    auto: '智能接力',
+    pc1: settings.backends.pc1.name || '电脑 1',
+    pc2: settings.backends.pc2.name || '电脑 2',
+    cloud: settings.backends.cloud.name || '24h 云端',
+    gemini: 'Gemini 本地',
+  };
+  return routeNames[settings.activeRoute] ?? '智能接力';
+}
 
 export default function App() {
   const [books, setBooks] = useState<BookDocument[]>(() => loadBooks());
   const [activeBookId, setActiveBookId] = useState<string>(() => loadActiveBookId(books));
-  const [progressMap, setProgressMap] = useState<Record<string, number>>(() => loadProgressMap());
   const [settings, setSettings] = useState<ReaderSettings>(() => loadSettings());
 
-  // Pure reading mode hides top header and bottom dock for zero-distraction reading
   const [pureMode, setPureMode] = useState(false);
-
-  // Clean bottom sheets
   const [shelfOpen, setShelfOpen] = useState(false);
   const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('appearance');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('nodes');
   const [importSheetOpen, setImportSheetOpen] = useState(false);
 
-  const paragraphRefs = useRef<Record<number, HTMLDivElement | null>>({});
-  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
-  const booksMountedRef = useRef(false);
-  const progressMountedRef = useRef(false);
+  const [qrBindToast, setQrBindToast] = useState<string | null>(null);
+  const [isHydratingBook, setIsHydratingBook] = useState(false);
+  const [isInIframe] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  });
+  const [dismissedIframeBanner, setDismissedIframeBanner] = useState(false);
+
+  const paragraphRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const scrollAnchorRef = useRef<{index: number; top: number} | null>(null);
+  const lastUserTouchAtRef = useRef<number>(0);
+  const saveMetaTimerRef = useRef<number | null>(null);
+  const saveSettingsTimerRef = useRef<number | null>(null);
+
+  // Flush any one-time legacy localStorage -> IndexedDB book body migration
+  useEffect(() => {
+    void flushPendingLegacyMigration();
+  }, []);
+
+  // Consume QR code 1-scan auto-binding (?bindSlot=pc1|pc2|cloud&url=https://...)
+  useEffect(() => {
+    const bound = consumeUrlNodeBinding(settings);
+    if (bound) {
+      setSettings(bound.nextSettings);
+      setQrBindToast(bound.boundMessage);
+      const timer = window.setTimeout(() => setQrBindToast(null), 6500);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const activeBook = useMemo(
     () => books.find((b) => b.id === activeBookId) ?? books[0],
     [books, activeBookId],
   );
 
-  const initialParagraphForActiveBook = useMemo(() => {
-    const p = progressMap[activeBook.id] ?? activeBook.lastParagraphIndex ?? 0;
-    return Math.min(Math.max(0, p), Math.max(0, activeBook.paragraphs.length - 1));
-  }, [activeBook.id, activeBook.lastParagraphIndex, activeBook.paragraphs.length, progressMap]);
-
-  // Windowed range for long texts (5,000+ chars) so mobile Safari keeps 60fps
-  const [windowRange, setWindowRange] = useState<{start: number; end: number}>(() => {
-    const total = activeBook.paragraphs.length;
-    if (total <= LONG_BOOK_WINDOW_THRESHOLD) {
-      return {start: 0, end: total};
-    }
-    const start = Math.max(0, initialParagraphForActiveBook - WINDOW_BACKWARD_PAD);
-    const end = Math.min(total, start + WINDOW_BACKWARD_PAD + WINDOW_FORWARD_PAD);
-    return {start, end};
-  });
-
-  const usingGptSovits = settings.ttsMode === 'gptsovits';
-  const activeGeminiVoiceName =
-    settings.geminiDirect.voiceDisplayName || settings.geminiDirect.prebuiltVoice;
-  const needsEngineConfig = usingGptSovits
-    ? settings.customLocalTts.endpointUrl.trim().length === 0
-    : settings.geminiDirect.apiKey.trim().length === 0;
-
-  // Persist books only when books array itself changes (import / delete / bookmark)
+  // Hydrate full paragraphs from IndexedDB when selecting an imported long book
   useEffect(() => {
-    if (!booksMountedRef.current) {
-      booksMountedRef.current = true;
-      return;
-    }
-    saveBooks(books);
-  }, [books]);
+    if (!activeBook || activeBook.contentLoaded) return;
+    let cancelled = false;
+    setIsHydratingBook(true);
 
-  // Persist lightweight reading progress map debounced (never serializes 5,000-char book bodies!)
-  useEffect(() => {
-    if (!progressMountedRef.current) {
-      progressMountedRef.current = true;
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      saveProgressMap(progressMap);
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [progressMap]);
+    void hydrateBookParagraphs(activeBook.id).then((paragraphs) => {
+      if (cancelled) return;
+      setIsHydratingBook(false);
+      if (paragraphs && paragraphs.length > 0) {
+        setBooks((prev) =>
+          prev.map((b) =>
+            b.id === activeBook.id
+              ? {
+                  ...b,
+                  paragraphs,
+                  paragraphCount: paragraphs.length,
+                  contentLoaded: true,
+                }
+              : b,
+          ),
+        );
+      }
+    });
 
-  useEffect(() => {
-    saveActiveBookId(activeBook.id);
-  }, [activeBook.id]);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBook]);
 
-  useEffect(() => {
-    saveSettings(settings);
-  }, [settings]);
-
-  // Apply Eye-Care Theme, Dark Class, Typography CSS Vars, and iOS Status Bar Meta
+  // Apply eye-care theme & native reader typography tokens to document root
   useEffect(() => {
     const root = document.documentElement;
-    const themeMeta = EYE_CARE_THEMES.find((t) => t.id === settings.theme) ?? EYE_CARE_THEMES[0];
-    const fontMeta = READER_FONTS.find((f) => f.id === settings.font) ?? READER_FONTS[0];
-
-    root.setAttribute('data-theme', themeMeta.id);
-    root.classList.toggle('dark', themeMeta.isDark);
+    root.setAttribute('data-theme', settings.theme);
+    const themeMeta =
+      EYE_CARE_THEMES.find((t) => t.id === settings.theme) ?? EYE_CARE_THEMES[0];
+    if (themeMeta.isDark) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    const fontMeta =
+      READER_FONTS.find((f) => f.id === settings.font) ?? READER_FONTS[0];
     root.style.setProperty('--reader-font-family', fontMeta.family);
     root.style.setProperty('--reader-font-size', `${settings.fontSize}px`);
     root.style.setProperty('--reader-line-height', String(settings.lineHeight));
 
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', themeMeta.themeColor);
-    }
-    const metaStatus = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-    if (metaStatus) {
-      metaStatus.setAttribute('content', themeMeta.statusBarStyle);
+    const metaThemeTag = document.querySelector('meta[name="theme-color"]');
+    if (metaThemeTag) {
+      metaThemeTag.setAttribute('content', themeMeta.themeColor);
     }
   }, [settings.theme, settings.font, settings.fontSize, settings.lineHeight]);
 
-  const handleParagraphProgress = useCallback(
-    (paragraphIndex: number) => {
-      setProgressMap((prev) => {
-        if (prev[activeBook.id] === paragraphIndex) return prev;
-        return {...prev, [activeBook.id]: paragraphIndex};
-      });
+  // Debounced lightweight metadata persistence (never serializes 50,000-char body!)
+  useEffect(() => {
+    if (saveMetaTimerRef.current !== null) {
+      window.clearTimeout(saveMetaTimerRef.current);
+    }
+    saveMetaTimerRef.current = window.setTimeout(() => {
+      saveMetaTimerRef.current = null;
+      saveBooksMeta(books);
+    }, 350);
+
+    return () => {
+      if (saveMetaTimerRef.current !== null) {
+        window.clearTimeout(saveMetaTimerRef.current);
+      }
+    };
+  }, [books]);
+
+  const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
+    setSettings((prev) => {
+      const next = {...prev, ...patch};
+      if (saveSettingsTimerRef.current !== null) {
+        window.clearTimeout(saveSettingsTimerRef.current);
+      }
+      saveSettingsTimerRef.current = window.setTimeout(() => {
+        saveSettingsTimerRef.current = null;
+        saveSettings(next);
+      }, 220);
+      return next;
+    });
+  }, []);
+
+  // Record passive user touch/wheel gestures so auto-scroll politely yields for 4s
+  useEffect(() => {
+    const markTouch = () => {
+      lastUserTouchAtRef.current = Date.now();
+    };
+    window.addEventListener('touchstart', markTouch, {passive: true});
+    window.addEventListener('touchmove', markTouch, {passive: true});
+    window.addEventListener('wheel', markTouch, {passive: true});
+    return () => {
+      window.removeEventListener('touchstart', markTouch);
+      window.removeEventListener('touchmove', markTouch);
+      window.removeEventListener('wheel', markTouch);
+    };
+  }, []);
+
+  const handleParagraphProgressChange = useCallback(
+    (nextIndex: number) => {
+      setBooks((prev) =>
+        prev.map((b) =>
+          b.id === activeBookId && b.lastParagraphIndex !== nextIndex
+            ? {...b, lastParagraphIndex: nextIndex}
+            : b,
+        ),
+      );
     },
-    [activeBook.id],
+    [activeBookId],
   );
 
   const audio = useAudioReader({
     book: activeBook,
-    initialParagraphIndex: initialParagraphForActiveBook,
     settings,
-    onParagraphChange: handleParagraphProgress,
+    onParagraphChange: handleParagraphProgressChange,
   });
 
-  // Reset rendered window cleanly when switching books
-  const prevBookForWindowRef = useRef(activeBook.id);
+  const totalParagraphs = activeBook.paragraphs.length;
+
+  const [windowRange, setWindowRange] = useState<{start: number; end: number}>(() =>
+    computeCenteredWindow(activeBook.lastParagraphIndex ?? 0, totalParagraphs),
+  );
+
+  // Re-center window whenever book switches or hydration finishes
   useEffect(() => {
-    if (prevBookForWindowRef.current !== activeBook.id) {
-      prevBookForWindowRef.current = activeBook.id;
-      paragraphRefs.current = {};
-      const total = activeBook.paragraphs.length;
-      if (total <= LONG_BOOK_WINDOW_THRESHOLD) {
-        setWindowRange({start: 0, end: total});
-      } else {
-        const start = Math.max(0, initialParagraphForActiveBook - WINDOW_BACKWARD_PAD);
-        const end = Math.min(total, start + WINDOW_BACKWARD_PAD + WINDOW_FORWARD_PAD);
-        setWindowRange({start, end});
-      }
-    }
-  }, [activeBook.id, activeBook.paragraphs.length, initialParagraphForActiveBook]);
-
-  // Keep rendered window covering activeParagraph when advancing or jumping via bookmark
-  useEffect(() => {
-    const total = activeBook.paragraphs.length;
-    if (total <= LONG_BOOK_WINDOW_THRESHOLD) {
-      if (windowRange.start !== 0 || windowRange.end !== total) {
-        setWindowRange({start: 0, end: total});
-      }
-      return;
-    }
-
-    if (
-      audio.activeParagraph < windowRange.start ||
-      audio.activeParagraph >= windowRange.end - 4
-    ) {
-      setWindowRange((prev) => {
-        const nextStart =
-          audio.activeParagraph < prev.start
-            ? Math.max(0, audio.activeParagraph - WINDOW_BACKWARD_PAD)
-            : prev.start;
-        const nextEnd = Math.min(
-          total,
-          Math.max(prev.end, audio.activeParagraph + WINDOW_FORWARD_PAD),
-        );
-        if (nextStart === prev.start && nextEnd === prev.end) return prev;
-        return {start: nextStart, end: nextEnd};
-      });
-    }
-  }, [activeBook.paragraphs.length, audio.activeParagraph, windowRange.end, windowRange.start]);
-
-  // Progressive forward expansion via IntersectionObserver when scrolling down long texts
-  useEffect(() => {
-    const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel) return;
-    if (windowRange.end >= activeBook.paragraphs.length) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setWindowRange((prev) => ({
-            ...prev,
-            end: Math.min(activeBook.paragraphs.length, prev.end + WINDOW_EXPAND_STEP),
-          }));
-        }
-      },
-      {rootMargin: '400px 0px'},
+    setWindowRange(
+      computeCenteredWindow(activeBook.lastParagraphIndex ?? 0, activeBook.paragraphs.length),
     );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [activeBook.paragraphs.length, windowRange.end]);
+  }, [activeBook.id, activeBook.contentLoaded, activeBook.paragraphs.length]);
 
-  // Smoothly keep active reading paragraph comfortably centered while listening
-  useEffect(() => {
-    if (!settings.autoScroll) return;
-    if (audio.status !== 'playing' && audio.status !== 'loading') return;
-    const targetEl = paragraphRefs.current[audio.activeParagraph];
-    if (targetEl) {
-      targetEl.scrollIntoView({behavior: 'smooth', block: 'center'});
-    }
-  }, [audio.activeParagraph, audio.status, settings.autoScroll]);
-
-  const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
-    setSettings((prev) => ({...prev, ...patch}));
-  }, []);
-
-  const openSettingsTab = useCallback((tab: SettingsTab) => {
-    setSettingsInitialTab(tab);
-    setSettingsOpen(true);
-  }, []);
-
-  const handleSelectBook = useCallback(
-    (bookId: string) => {
-      audio.stopAllPlayback();
-      setActiveBookId(bookId);
-      setShelfOpen(false);
-      window.scrollTo({top: 0, behavior: 'smooth'});
-    },
-    [audio],
-  );
-
-  const handleImportBook = useCallback(
-    (
-      newBook: BookDocument,
-      options?: {autoPlay?: boolean; enableScriptMode?: boolean},
-    ) => {
-      setBooks((prev) => [newBook, ...prev]);
-      setActiveBookId(newBook.id);
-
-      const nextScriptMode =
-        options?.enableScriptMode !== undefined
-          ? options.enableScriptMode
-          : settings.scriptMode;
-
-      if (nextScriptMode !== settings.scriptMode) {
-        setSettings((prev) => ({...prev, scriptMode: nextScriptMode}));
-      }
-
-      window.scrollTo({top: 0, behavior: 'smooth'});
-
-      if (options?.autoPlay) {
-        void audio.playParagraph(0, newBook, nextScriptMode);
-      } else {
-        audio.stopAllPlayback();
-      }
-    },
-    [audio, settings.scriptMode],
-  );
-
-  const handleDeleteBook = useCallback(
-    (bookId: string) => {
-      setBooks((prev) => {
-        const next = prev.filter((b) => b.id !== bookId);
-        if (bookId === activeBookId && next.length > 0) {
-          audio.stopAllPlayback();
-          setActiveBookId(next[0].id);
-        }
-        return next;
-      });
-    },
-    [activeBookId, audio],
-  );
-
-  const handleToggleBookmark = useCallback(
-    (paragraphIndex: number) => {
-      setBooks((prev) =>
-        prev.map((b) => {
-          if (b.id !== activeBook.id) return b;
-          const exists = b.bookmarks.includes(paragraphIndex);
-          const nextBookmarks = exists
-            ? b.bookmarks.filter((i) => i !== paragraphIndex)
-            : [...b.bookmarks, paragraphIndex].sort((a, c) => a - c);
-          return {...b, bookmarks: nextBookmarks};
-        }),
-      );
-    },
-    [activeBook.id],
-  );
-
-  const handleJumpToBookmark = useCallback(
-    (paragraphIndex: number) => {
-      setShelfOpen(false);
-      audio.selectParagraphWithoutPlay(paragraphIndex);
-      window.requestAnimationFrame(() => {
-        const targetEl = paragraphRefs.current[paragraphIndex];
-        if (targetEl) {
-          targetEl.scrollIntoView({behavior: 'smooth', block: 'center'});
-        }
-      });
-    },
-    [audio],
-  );
-
-  const handleParagraphClick = useCallback(
-    (index: number) => {
-      if (audio.status === 'playing' || audio.status === 'loading') {
-        if (index === audio.activeParagraph) {
-          setPureMode((v) => !v);
-        } else {
-          audio.unlockAudioForIOS();
-          void audio.playParagraph(index);
-        }
+  const captureViewportAnchor = useCallback(() => {
+    const vh = window.innerHeight;
+    for (const [idx, el] of paragraphRefs.current.entries()) {
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom > 56 && rect.top < vh - 80) {
+        scrollAnchorRef.current = {index: idx, top: rect.top};
         return;
       }
+    }
+  }, []);
 
-      if (index === audio.activeParagraph) {
-        setPureMode((v) => !v);
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    if (!anchor) return;
+    scrollAnchorRef.current = null;
+    const el = paragraphRefs.current.get(anchor.index);
+    if (el) {
+      const delta = el.getBoundingClientRect().top - anchor.top;
+      if (Math.abs(delta) > 1) {
+        window.scrollBy(0, delta);
+      }
+    }
+  }, [windowRange.start, windowRange.end]);
+
+  // Keep active paragraph inside the bounded 66-item sliding window & auto-scroll smoothly
+  useEffect(() => {
+    if (totalParagraphs === 0) return;
+    const idx = audio.activeParagraph;
+
+    if (idx < windowRange.start + 4 || idx >= windowRange.end - 4) {
+      const nextWin = computeCenteredWindow(idx, totalParagraphs);
+      if (nextWin.start !== windowRange.start || nextWin.end !== windowRange.end) {
+        setWindowRange(nextWin);
+      }
+    }
+
+    if (!settings.autoScroll) return;
+    if (Date.now() - lastUserTouchAtRef.current < USER_SCROLL_GRACE_MS) return;
+
+    const timer = window.setTimeout(() => {
+      const el = paragraphRefs.current.get(idx);
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const topSafe = 96;
+      const bottomSafe = window.innerHeight - 160;
+      if (rect.top < topSafe || rect.bottom > bottomSafe) {
+        el.scrollIntoView({behavior: 'smooth', block: 'center'});
+      }
+    }, 60);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    audio.activeParagraph,
+    settings.autoScroll,
+    totalParagraphs,
+    windowRange.end,
+    windowRange.start,
+  ]);
+
+  const visibleParagraphs = useMemo(
+    () => activeBook.paragraphs.slice(windowRange.start, windowRange.end),
+    [activeBook.paragraphs, windowRange.end, windowRange.start],
+  );
+
+  useEffect(() => {
+    recordDomParagraphCount(visibleParagraphs.length);
+  }, [visibleParagraphs.length]);
+
+  const shiftWindowUp = useCallback(() => {
+    if (windowRange.start <= 0) return;
+    captureViewportAnchor();
+    const nextStart = Math.max(0, windowRange.start - WINDOW_SHIFT_STEP);
+    const nextEnd = Math.min(totalParagraphs, nextStart + WINDOW_MAX_SIZE);
+    setWindowRange({start: nextStart, end: nextEnd});
+  }, [captureViewportAnchor, totalParagraphs, windowRange.start]);
+
+  const shiftWindowDown = useCallback(() => {
+    if (windowRange.end >= totalParagraphs) return;
+    captureViewportAnchor();
+    const nextEnd = Math.min(totalParagraphs, windowRange.end + WINDOW_SHIFT_STEP);
+    const nextStart = Math.max(0, nextEnd - WINDOW_MAX_SIZE);
+    setWindowRange({start: nextStart, end: nextEnd});
+  }, [captureViewportAnchor, totalParagraphs, windowRange.end]);
+
+  const registerParagraphRef = useCallback((index: number, el: HTMLDivElement | null) => {
+    if (el) {
+      paragraphRefs.current.set(index, el);
+    } else {
+      paragraphRefs.current.delete(index);
+    }
+  }, []);
+
+  const bookmarkSet = useMemo(() => new Set(activeBook.bookmarks), [activeBook.bookmarks]);
+
+  const handleParagraphSelect = useCallback(
+    (index: number) => {
+      if (audio.activeParagraph === index) {
+        audio.togglePlayPause();
+      } else if (audio.status === 'playing' || audio.status === 'loading') {
+        audio.unlockAudioForIOS();
+        void audio.playParagraph(index);
       } else {
         audio.selectParagraphWithoutPlay(index);
       }
@@ -512,556 +379,617 @@ export default function App() {
     [audio],
   );
 
-  const handlePlayOrPauseParagraph = useCallback(
+  const handleInlinePlayToggle = useCallback(
     (index: number) => {
-      audio.unlockAudioForIOS();
-      if (index === audio.activeParagraph && (audio.status === 'playing' || audio.status === 'loading')) {
+      if (audio.activeParagraph === index && (audio.status === 'playing' || audio.status === 'loading')) {
         audio.togglePlayPause();
       } else {
+        audio.unlockAudioForIOS();
         void audio.playParagraph(index);
       }
     },
     [audio],
   );
 
-  const setParagraphRef = useCallback((index: number, el: HTMLDivElement | null) => {
-    if (el) {
-      paragraphRefs.current[index] = el;
-    } else {
-      delete paragraphRefs.current[index];
-    }
-  }, []);
-
-  const bookmarkSet = useMemo(() => new Set(activeBook.bookmarks), [activeBook.bookmarks]);
-
-  const totalParagraphs = Math.max(1, activeBook.paragraphs.length);
-  const progressPct = Math.round(((audio.activeParagraph + 1) / totalParagraphs) * 100);
-  const estMinutes = estimateListeningMinutes(activeBook.charCount, settings.playbackRate);
-  const isCurrentBookmarked = bookmarkSet.has(audio.activeParagraph);
-  const visibleParagraphs = useMemo(
-    () => activeBook.paragraphs.slice(windowRange.start, windowRange.end),
-    [activeBook.paragraphs, windowRange.start, windowRange.end],
+  const handleToggleBookmark = useCallback(
+    (index: number) => {
+      setBooks((prev) =>
+        prev.map((b) => {
+          if (b.id !== activeBook.id) return b;
+          const exists = b.bookmarks.includes(index);
+          const nextBookmarks = exists
+            ? b.bookmarks.filter((i) => i !== index)
+            : [...b.bookmarks, index].sort((x, y) => x - y);
+          const nextSnippets = {...(b.bookmarkSnippets ?? {})};
+          if (exists) {
+            delete nextSnippets[index];
+          } else if (b.paragraphs[index]) {
+            nextSnippets[index] = b.paragraphs[index].slice(0, 48);
+          }
+          return {
+            ...b,
+            bookmarks: nextBookmarks,
+            bookmarkSnippets: nextSnippets,
+          };
+        }),
+      );
+    },
+    [activeBook.id],
   );
 
-  const rateText = `${settings.playbackRate.toFixed(2).replace(/\.00$/, '.0')}x`;
+  const handleSelectBook = useCallback(
+    (bookId: string) => {
+      setActiveBookId(bookId);
+      saveActiveBookId(bookId);
+      setShelfOpen(false);
+      window.scrollTo({top: 0});
+    },
+    [],
+  );
+
+  const handleJumpToBookmark = useCallback(
+    (paragraphIndex: number) => {
+      setShelfOpen(false);
+      setWindowRange(computeCenteredWindow(paragraphIndex, totalParagraphs));
+      audio.selectParagraphWithoutPlay(paragraphIndex);
+      window.setTimeout(() => {
+        paragraphRefs.current
+          .get(paragraphIndex)
+          ?.scrollIntoView({behavior: 'smooth', block: 'center'});
+      }, 80);
+    },
+    [audio, totalParagraphs],
+  );
+
+  const handleDeleteBook = useCallback(
+    (bookId: string) => {
+      removeBookContent(bookId);
+      setBooks((prev) => {
+        const remaining = prev.filter((b) => b.id !== bookId);
+        if (activeBookId === bookId && remaining[0]) {
+          setActiveBookId(remaining[0].id);
+          saveActiveBookId(remaining[0].id);
+        }
+        return remaining;
+      });
+    },
+    [activeBookId],
+  );
+
+  const handleImportBook = useCallback(
+    (
+      newBook: BookDocument,
+      options?: {autoPlay?: boolean; enableScriptMode?: boolean},
+    ) => {
+      const hydratedBook: BookDocument = {
+        ...newBook,
+        paragraphCount: newBook.paragraphs.length,
+        contentLoaded: true,
+      };
+      void persistBookContent(hydratedBook);
+
+      setBooks((prev) => [hydratedBook, ...prev]);
+      setActiveBookId(hydratedBook.id);
+      saveActiveBookId(hydratedBook.id);
+      setWindowRange(computeCenteredWindow(0, hydratedBook.paragraphs.length));
+
+      if (options?.enableScriptMode && !settings.scriptMode) {
+        updateSettings({scriptMode: true});
+      }
+
+      window.scrollTo({top: 0});
+
+      if (options?.autoPlay) {
+        const effectiveScript = options.enableScriptMode ? true : settings.scriptMode;
+        void audio.playParagraph(0, hydratedBook, effectiveScript);
+      }
+    },
+    [audio, settings.scriptMode, updateSettings],
+  );
+
+  const openNodeSettings = useCallback(() => {
+    setVoiceSheetOpen(false);
+    setSettingsInitialTab('nodes');
+    setSettingsOpen(true);
+  }, []);
+
+  const currentVoice = useMemo(() => getVoiceById(settings.voiceId), [settings.voiceId]);
+  const routeConfigured = hasAnyConfiguredRoute(settings);
+  const routeSummaryLabel = getConfiguredRouteSummary(settings, audio.activeNodeLabel);
+  const displayTotalParagraphs = activeBook.paragraphCount ?? totalParagraphs;
+  const progressPercent =
+    displayTotalParagraphs > 0
+      ? Math.min(100, Math.round(((audio.activeParagraph + 1) / displayTotalParagraphs) * 100))
+      : 0;
+  const estimatedMinutes = estimateListeningMinutes(activeBook.charCount, settings.playbackRate);
 
   return (
     <div
-      className="flex min-h-dvh w-full flex-col"
-      style={{backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)'}}
+      className="min-h-[100dvh] transition-colors duration-200"
+      style={{
+        backgroundColor: 'var(--bg-canvas)',
+        color: 'var(--text-primary)',
+      }}
     >
       <OfflineIndicator />
 
-      {/* =====================================================================
-          Top Navigation Bar — Clean 52px iOS-safe sticky header (3 clear actions)
-         ===================================================================== */}
-      <header
-        className="pt-safe fixed top-0 right-0 left-0 z-30"
-        style={{
-          backgroundColor: 'var(--bg-glass)',
-          borderBottom: '1px solid var(--border-subtle)',
-          transform: pureMode ? 'translateY(-100%)' : 'translateY(0)',
-          opacity: pureMode ? 0 : 1,
-          pointerEvents: pureMode ? 'none' : 'auto',
-        }}
-      >
-        <div className="mx-auto flex h-[52px] max-w-7xl items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6">
-          {/* Left: Mobile Bookshelf + Brand / Active Title */}
-          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+      {/* Top Navigation Bar (hidden in Pure Mode) */}
+      {!pureMode ? (
+        <header
+          className="pt-safe sticky top-0 z-30"
+          style={{
+            backgroundColor: 'var(--bg-glass)',
+            borderBottom: '1px solid var(--border-subtle)',
+          }}
+        >
+          <div className="mx-auto flex h-14 max-w-2xl items-center justify-between gap-2 px-3.5 sm:px-5">
             <button
               type="button"
               onClick={() => setShelfOpen(true)}
-              aria-label="打开书架"
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl lg:hidden"
-              style={{color: 'var(--text-primary)'}}
+              className="flex min-h-[42px] min-w-0 items-center gap-2 rounded-xl px-2.5 py-1.5 text-left active:opacity-80"
+              style={{backgroundColor: 'var(--bg-surface)'}}
             >
-              <BookOpen className="h-5 w-5" />
+              <BookOpen className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold leading-tight">
+                  {activeBook.title}
+                </div>
+                <div className="truncate text-[10px]" style={{color: 'var(--text-muted)'}}>
+                  书架 · 共 {books.length} 本 · 约 {estimatedMinutes} 分钟
+                </div>
+              </div>
             </button>
-            <span
-              className="truncate text-base font-semibold tracking-tight whitespace-nowrap"
-              style={{fontFamily: 'var(--reader-font-family)'}}
-            >
-              清韵听书
-            </span>
-          </div>
 
-          {/* Center: Active Book Title (tablet & desktop) */}
-          <div className="hidden min-w-0 flex-1 justify-center md:flex">
-            <span
-              className="max-w-md truncate text-sm font-medium"
-              style={{color: 'var(--text-secondary)'}}
-            >
-              {activeBook.title}
-            </span>
-          </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setImportSheetOpen(true)}
+                aria-label="导入文字"
+                className="flex min-h-[40px] items-center gap-1 rounded-xl px-3 text-xs font-semibold active:scale-[0.98]"
+                style={{
+                  backgroundColor: 'var(--accent)',
+                  color: 'var(--accent-fg)',
+                }}
+              >
+                <Plus className="h-4 w-4" />
+                <span>导入</span>
+              </button>
 
-          {/* Right: Import CTA + Pure Reading Mode */}
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setImportSheetOpen(true)}
-              aria-label="导入文字"
-              className="flex min-h-[38px] items-center gap-1 rounded-xl px-3 text-xs font-semibold whitespace-nowrap active:scale-[0.98]"
+              <button
+                type="button"
+                onClick={() => setPureMode(true)}
+                aria-label="进入沉浸阅读"
+                title="隐藏工具栏"
+                className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl active:opacity-80"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <Eye className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsInitialTab('nodes');
+                  setSettingsOpen(true);
+                }}
+                aria-label="节点与设置"
+                className="relative flex min-h-[40px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium active:opacity-80"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <Settings2 className="h-4 w-4" style={{color: 'var(--accent)'}} />
+                <span className="hidden sm:inline">节点</span>
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{
+                    backgroundColor: routeConfigured ? '#1f9d55' : '#d97706',
+                  }}
+                />
+              </button>
+            </div>
+          </div>
+        </header>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setPureMode(false)}
+          aria-label="退出沉浸模式"
+          className="fixed top-4 right-4 z-30 flex min-h-[38px] items-center gap-1.5 rounded-full px-3 text-xs font-medium shadow-md"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            color: 'var(--text-secondary)',
+            border: '1px solid var(--border-strong)',
+          }}
+        >
+          <EyeOff className="h-3.5 w-3.5" />
+          <span>显示控制栏</span>
+        </button>
+      )}
+
+      {/* Floating Toasts: QR Binding Confirmation & Automatic Failover Notice */}
+      {(qrBindToast || audio.failoverNotice) && (
+        <div className="pointer-events-none fixed top-16 right-0 left-0 z-40 mx-auto flex max-w-md flex-col gap-2 px-4">
+          {qrBindToast && (
+            <div
+              className="pointer-events-auto flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium shadow-lg"
+              style={{
+                backgroundColor: '#176b3a',
+                color: '#ffffff',
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{qrBindToast}</span>
+              </div>
+              <button type="button" onClick={() => setQrBindToast(null)} aria-label="关闭提示">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {audio.failoverNotice && (
+            <div
+              className="pointer-events-auto flex items-center gap-2 rounded-2xl px-3.5 py-2 text-xs font-medium shadow-md"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--accent)',
+              }}
+            >
+              <Zap className="h-3.5 w-3.5 shrink-0" style={{color: 'var(--accent)'}} />
+              <span>{audio.failoverNotice}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Reading Canvas */}
+      <main className="mx-auto max-w-2xl px-3.5 pt-4 pb-36 sm:px-6">
+        {/* AI Studio / iframe escape hint */}
+        {isInIframe && !dismissedIframeBanner && (
+          <div
+            className="mb-3 flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              border: '1px solid var(--border-strong)',
+            }}
+          >
+            <span style={{color: 'var(--text-secondary)'}}>
+              当前在预览框内运行，建议在 Safari 打开独立全屏极速版（可添加到主屏幕）
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <a
+                href={OFFICIAL_STANDALONE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-semibold"
+                style={{
+                  backgroundColor: 'var(--accent)',
+                  color: 'var(--accent-fg)',
+                }}
+              >
+                <span>Safari 打开</span>
+                <ExternalLink className="h-3 w-3" />
+              </a>
+              <button
+                type="button"
+                onClick={() => setDismissedIframeBanner(true)}
+                aria-label="关闭横幅"
+                style={{color: 'var(--text-muted)'}}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* First-time Zero-Config Onboarding Card */}
+        {!routeConfigured && (
+          <div
+            onClick={openNodeSettings}
+            className="mb-4 flex cursor-pointer items-center justify-between gap-3 rounded-2xl p-3.5 active:scale-[0.99]"
+            style={{
+              backgroundColor: 'var(--bg-highlight)',
+              border: '1px solid var(--bg-highlight-ring)',
+            }}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Zap className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
+                <span>一步开启无限长文畅读（双电脑扫码 / 24h 免费云端）</span>
+              </div>
+              <p className="mt-0.5 text-[11px]" style={{color: 'var(--text-secondary)'}}>
+                电脑双击一键启动包扫码即连，或填入 24h 云端地址，从此告别断线与限流
+              </p>
+            </div>
+            <span
+              className="shrink-0 rounded-xl px-3 py-1.5 text-xs font-semibold"
               style={{
                 backgroundColor: 'var(--accent)',
                 color: 'var(--accent-fg)',
               }}
             >
-              <Plus className="h-3.5 w-3.5 shrink-0" />
-              <span>导入</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPureMode(true)}
-              aria-label="进入纯净阅读模式"
-              title="纯净阅读模式（点击正文可随时恢复控制栏）"
-              className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              <EyeOff className="h-4 w-4" />
-            </button>
+              去绑定
+            </span>
           </div>
-        </div>
-      </header>
+        )}
 
-      {/* =====================================================================
-          Main Workspace: Desktop 2-Column Studio / Mobile Full Reading Canvas
-         ===================================================================== */}
-      <div className="mx-auto flex w-full max-w-7xl flex-1 pt-[52px]">
-        {/* Desktop Quiet Left Sidebar */}
-        <aside
-          className="hidden shrink-0 lg:block"
-          style={{
-            width: pureMode ? '0px' : '300px',
-            opacity: pureMode ? 0 : 1,
-            overflow: 'hidden',
-            borderRight: pureMode ? 'none' : '1px solid var(--border-subtle)',
-          }}
-        >
-          <div className="sticky top-[52px] h-[calc(100dvh-52px)] w-[300px] p-5">
-            <BookshelfPanel
-              books={books}
-              activeBookId={activeBook.id}
-              progressMap={progressMap}
-              playbackRate={settings.playbackRate}
-              onSelectBook={handleSelectBook}
-              onJumpToBookmark={handleJumpToBookmark}
-              onDeleteBook={handleDeleteBook}
-              onOpenImport={() => setImportSheetOpen(true)}
-            />
-          </div>
-        </aside>
-
-        {/* Central Pure Reading Canvas */}
-        <main className="flex-1 px-5 pt-5 pb-36 sm:px-10 sm:pt-8 md:px-16">
-          <article className="mx-auto max-w-[66ch]">
-            {/* Book Header */}
-            <header className="mb-6">
-              <div className="flex items-start justify-between gap-4">
-                <h1
-                  className="text-2xl leading-snug font-semibold tracking-tight sm:text-3xl"
-                  style={{
-                    fontFamily: 'var(--reader-font-family)',
-                  }}
-                >
-                  {activeBook.title}
-                </h1>
-
-                <button
-                  type="button"
-                  onClick={() => handleToggleBookmark(audio.activeParagraph)}
-                  aria-label={isCurrentBookmarked ? '取消当前段落书签' : '为当前段落添加书签'}
-                  className="flex min-h-[42px] min-w-[42px] shrink-0 items-center justify-center rounded-full"
-                  style={{
-                    backgroundColor: isCurrentBookmarked ? 'var(--accent-soft)' : 'transparent',
-                    color: isCurrentBookmarked ? 'var(--accent)' : 'var(--text-muted)',
-                  }}
-                >
-                  <Bookmark
-                    className="h-5 w-5"
-                    fill={isCurrentBookmarked ? 'currentColor' : 'none'}
-                  />
-                </button>
-              </div>
-
-              <div
-                className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
-                style={{color: 'var(--text-muted)'}}
-              >
-                <span className="tabular-nums">{activeBook.charCount.toLocaleString()} 字</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">约听 {estMinutes} 分钟</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">
-                  {audio.activeParagraph + 1} / {totalParagraphs} 段
-                </span>
-                {settings.scriptMode && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span style={{color: 'var(--accent)'}}>剧本演绎开</span>
-                  </>
-                )}
-              </div>
-
-              {/* Clear First-Run Setup Banner if API Key / Local Endpoint is missing */}
-              {needsEngineConfig && !pureMode && (
-                <div
-                  className="mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl px-4 py-3 text-xs"
-                  style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    border: '1px solid var(--bg-highlight-ring)',
-                  }}
-                >
-                  <div className="min-w-0 leading-relaxed" style={{color: 'var(--text-primary)'}}>
-                    {usingGptSovits
-                      ? '还差一步：请填写本地 GPT-SoVITS 接口地址（/tts）即可开始朗读'
-                      : '还差一步：填入你的免费 Gemini API Key（AIza...），即可试听女声与朗读'}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openSettingsTab('app')}
-                      className="min-h-[34px] rounded-xl px-2.5 font-medium whitespace-nowrap"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-subtle)',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      装到桌面
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openSettingsTab('engine')}
-                      className="min-h-[34px] rounded-xl px-3 font-semibold whitespace-nowrap"
-                      style={{
-                        backgroundColor: 'var(--accent)',
-                        color: 'var(--accent-fg)',
-                      }}
-                    >
-                      {usingGptSovits ? '填写地址' : '立即配置 Key'}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div
-                className="mt-5 h-px w-full"
-                style={{backgroundColor: 'var(--border-subtle)'}}
-              />
-            </header>
-
-            {/* Error Banner */}
-            {audio.error && (
-              <div
-                role="alert"
-                className="mb-5 flex flex-col gap-3 rounded-2xl p-4 text-xs sm:flex-row sm:items-center sm:justify-between"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  border: '1px solid var(--border-strong)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                <span className="leading-relaxed">{audio.error}</span>
-                <div className="flex shrink-0 items-center gap-2">
+        {/* Audio Error Banner with 1-tap jump to Node Settings */}
+        {audio.error && (
+          <div
+            className="mb-4 flex items-start justify-between gap-2.5 rounded-2xl p-3.5 text-xs"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              border: '1px solid #c94a38',
+            }}
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#c94a38]" />
+              <div className="space-y-1.5">
+                <p className="leading-relaxed">{audio.error}</p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={openNodeSettings}
+                    className="rounded-lg px-2.5 py-1 font-semibold"
+                    style={{
+                      backgroundColor: 'var(--accent)',
+                      color: 'var(--accent-fg)',
+                    }}
+                  >
+                    检查电脑 / 24h 云端节点
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
                       audio.unlockAudioForIOS();
                       void audio.playParagraph(audio.activeParagraph);
                     }}
-                    className="flex min-h-[36px] items-center gap-1 rounded-lg px-3 font-medium whitespace-nowrap"
+                    className="rounded-lg px-2.5 py-1 font-medium"
                     style={{
-                      backgroundColor: 'var(--accent)',
-                      color: 'var(--accent-fg)',
+                      backgroundColor: 'var(--bg-surface)',
+                      color: 'var(--text-primary)',
                     }}
                   >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>重试</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openSettingsTab('engine')}
-                    className="min-h-[36px] rounded-lg px-3 font-medium whitespace-nowrap"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    检查设置
+                    重试本段
                   </button>
                 </div>
               </div>
-            )}
+            </div>
+            <button
+              type="button"
+              onClick={audio.clearError}
+              aria-label="关闭错误提示"
+              style={{color: 'var(--text-muted)'}}
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
-            {/* Backward window expand control for long texts */}
+        {/* Book Title Heading */}
+        <div className="mb-4 px-3">
+          <h1 className="text-xl font-bold tracking-tight sm:text-2xl">{activeBook.title}</h1>
+          <div
+            className="mt-1 flex flex-wrap items-center gap-2 text-xs"
+            style={{color: 'var(--text-muted)'}}
+          >
+            <span>{(activeBook.charCount / 1000).toFixed(1)}k 字</span>
+            <span>·</span>
+            <span>共 {displayTotalParagraphs} 段</span>
+            <span>·</span>
+            <span>进度 {progressPercent}%</span>
+          </div>
+        </div>
+
+        {/* Hydrating spinner for large IndexedDB books */}
+        {isHydratingBook && totalParagraphs === 0 ? (
+          <div
+            className="flex items-center justify-center gap-2 py-16 text-xs"
+            style={{color: 'var(--text-muted)'}}
+          >
+            <Loader2 className="h-4 w-4 animate-spin" style={{color: 'var(--accent)'}} />
+            <span>正在极速载入长文内容…</span>
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {/* Upper sliding-window control when scrolled deep into a 50,000-char book */}
             {windowRange.start > 0 && (
-              <div className="mb-4 flex justify-center">
+              <div className="py-2 text-center">
                 <button
                   type="button"
-                  onClick={() =>
-                    setWindowRange((prev) => ({
-                      ...prev,
-                      start: Math.max(0, prev.start - WINDOW_EXPAND_STEP),
-                    }))
-                  }
-                  className="flex min-h-[38px] items-center gap-1.5 rounded-full px-4 text-xs font-medium"
+                  onClick={shiftWindowUp}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-4 text-xs font-medium active:opacity-80"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-subtle)',
                     color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-subtle)',
                   }}
                 >
                   <ChevronUp className="h-3.5 w-3.5" />
-                  <span>加载前面段落（还有 {windowRange.start} 段）</span>
+                  <span>查看前文（已隐藏前 {windowRange.start} 段以保持手机 60 帧流畅）</span>
                 </button>
               </div>
             )}
 
-            {/* Windowed Memoized Paragraphs */}
-            <div className="space-y-3">
-              {visibleParagraphs.map((para, offset) => {
-                const idx = windowRange.start + offset;
-                return (
-                  <ParagraphItem
-                    key={`${activeBook.id}-${idx}`}
-                    index={idx}
-                    text={para}
-                    totalParagraphs={totalParagraphs}
-                    isSelected={idx === audio.activeParagraph}
-                    status={idx === audio.activeParagraph ? audio.status : 'idle'}
-                    isBookmarked={bookmarkSet.has(idx)}
-                    isExporting={audio.isExporting}
-                    scriptMode={settings.scriptMode}
-                    showControls={!pureMode}
-                    setRef={setParagraphRef}
-                    onParagraphClick={handleParagraphClick}
-                    onPlayOrPause={handlePlayOrPauseParagraph}
-                    onToggleBookmark={handleToggleBookmark}
-                    onExportAudio={() => void audio.exportCurrentAudio()}
-                  />
-                );
-              })}
-            </div>
+            {visibleParagraphs.map((text, offset) => {
+              const absIndex = windowRange.start + offset;
+              const isSelected = absIndex === audio.activeParagraph;
+              return (
+                <ParagraphItem
+                  key={absIndex}
+                  index={absIndex}
+                  text={text}
+                  isSelected={isSelected}
+                  selectedStatus={isSelected ? audio.status : 'idle'}
+                  isBookmarked={bookmarkSet.has(absIndex)}
+                  showInlineBar={isSelected && !pureMode}
+                  totalParagraphs={totalParagraphs}
+                  scriptMode={settings.scriptMode}
+                  isExporting={isSelected ? audio.isExporting : false}
+                  onSelect={handleParagraphSelect}
+                  onInlinePlayToggle={handleInlinePlayToggle}
+                  onToggleBookmark={handleToggleBookmark}
+                  onExportAudio={audio.exportCurrentAudio}
+                  onRegisterRef={registerParagraphRef}
+                />
+              );
+            })}
 
-            {/* Progressive forward sentinel & button for long texts */}
-            {windowRange.end < activeBook.paragraphs.length && (
-              <div ref={loadMoreSentinelRef} className="mt-6 flex justify-center">
+            {/* Lower sliding-window control */}
+            {windowRange.end < totalParagraphs && (
+              <div className="py-3 text-center">
                 <button
                   type="button"
-                  onClick={() =>
-                    setWindowRange((prev) => ({
-                      ...prev,
-                      end: Math.min(activeBook.paragraphs.length, prev.end + WINDOW_EXPAND_STEP),
-                    }))
-                  }
-                  className="min-h-[40px] rounded-full px-5 text-xs font-medium"
+                  onClick={shiftWindowDown}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full px-4 text-xs font-medium active:opacity-80"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-subtle)',
                     color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-subtle)',
                   }}
                 >
-                  继续展开后文（还有 {activeBook.paragraphs.length - windowRange.end} 段）
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>继续向下浏览（后方还有 {totalParagraphs - windowRange.end} 段）</span>
                 </button>
               </div>
             )}
+          </div>
+        )}
+      </main>
 
-            {/* Quiet end-of-chapter ornament */}
-            {windowRange.end >= activeBook.paragraphs.length && (
-              <footer
-                className="mt-12 pt-6 text-center text-xs"
-                style={{
-                  borderTop: '1px solid var(--border-subtle)',
-                  color: 'var(--text-muted)',
-                }}
-              >
-                <p>全篇完 · 轻点当前段落可随时切换纯净阅读模式</p>
-              </footer>
-            )}
-          </article>
-        </main>
-      </div>
-
-      {/* =====================================================================
-          Pure Mode Subtle Exit Strip & Ultra-Thin Reading Progress Bar
-         ===================================================================== */}
-      {pureMode && (
-        <div className="pb-safe fixed right-0 bottom-0 left-0 z-30 flex flex-col items-center">
-          <button
-            type="button"
-            onClick={() => setPureMode(false)}
-            className="mb-3 flex min-h-[40px] items-center gap-1.5 rounded-full px-4 text-xs font-medium"
+      {/* Bottom Floating Playback Dock */}
+      {!pureMode && (
+        <div className="pb-safe pointer-events-none fixed right-0 bottom-0 left-0 z-30 px-3 pb-3 sm:px-5">
+          <div
+            className="pointer-events-auto mx-auto flex max-w-xl items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5"
             style={{
-              backgroundColor: 'var(--bg-glass)',
-              border: '1px solid var(--border-subtle)',
-              color: 'var(--text-secondary)',
+              backgroundColor: 'var(--bg-elevated)',
+              border: '1px solid var(--border-strong)',
               boxShadow: 'var(--shadow-soft)',
             }}
           >
-            <Eye className="h-3.5 w-3.5" />
-            <span>显示控制栏</span>
-            <span aria-hidden="true">·</span>
-            <span className="tabular-nums">{progressPct}%</span>
-          </button>
-          <div className="h-0.5 w-full" style={{backgroundColor: 'var(--border-subtle)'}}>
-            <div
-              className="h-full"
-              style={{
-                width: `${progressPct}%`,
-                backgroundColor: 'var(--accent)',
-              }}
-            />
+            {/* Left: Voice & Active Node Switcher Pill */}
+            <button
+              type="button"
+              onClick={() => setVoiceSheetOpen(true)}
+              className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 py-1 text-left active:opacity-80"
+              style={{backgroundColor: 'var(--bg-surface)'}}
+            >
+              <div
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent)',
+                }}
+              >
+                {audio.status === 'playing' ? (
+                  <div className="flex h-3.5 items-center gap-0.5">
+                    <span
+                      className="voice-bar h-full w-0.5 rounded-full"
+                      style={{backgroundColor: 'var(--accent)', animationDelay: '0ms'}}
+                    />
+                    <span
+                      className="voice-bar h-full w-0.5 rounded-full"
+                      style={{backgroundColor: 'var(--accent)', animationDelay: '180ms'}}
+                    />
+                    <span
+                      className="voice-bar h-full w-0.5 rounded-full"
+                      style={{backgroundColor: 'var(--accent)', animationDelay: '340ms'}}
+                    />
+                  </div>
+                ) : (
+                  <Headphones className="h-4 w-4" />
+                )}
+              </div>
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-xs font-semibold">{currentVoice.name}</span>
+                  <span
+                    className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      color: 'var(--accent)',
+                    }}
+                  >
+                    {settings.playbackRate}x
+                  </span>
+                </div>
+                <div className="truncate text-[10px]" style={{color: 'var(--text-muted)'}}>
+                  {routeConfigured ? `通道：${routeSummaryLabel}` : '点此切换音色 / 绑定电脑'}
+                </div>
+              </div>
+            </button>
+
+            {/* Right: Transport Controls */}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={audio.prevParagraph}
+                disabled={audio.activeParagraph <= 0}
+                aria-label="上一段"
+                className="flex min-h-[42px] min-w-[40px] items-center justify-center rounded-xl disabled:opacity-35 active:opacity-80"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <SkipBack className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={audio.togglePlayPause}
+                aria-label={audio.status === 'playing' ? '暂停朗读' : '开始朗读'}
+                className="flex min-h-[46px] min-w-[54px] items-center justify-center rounded-xl font-semibold active:scale-[0.97]"
+                style={{
+                  backgroundColor: 'var(--accent)',
+                  color: 'var(--accent-fg)',
+                }}
+              >
+                {audio.status === 'loading' ? (
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                ) : audio.status === 'playing' ? (
+                  <Pause className="h-5 w-5" />
+                ) : (
+                  <Play className="ml-0.5 h-5 w-5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={audio.nextParagraph}
+                disabled={audio.activeParagraph >= Math.max(0, totalParagraphs - 1)}
+                aria-label="下一段"
+                className="flex min-h-[42px] min-w-[40px] items-center justify-center rounded-xl disabled:opacity-35 active:opacity-80"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <SkipForward className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* =====================================================================
-          Bottom Floating Acoustic Dock — Clean 3-Zone Thumb Ergonomics
-          [ 换声 ]       [ 上一段  ▶  下一段 ]       [ 设置 ]
-         ===================================================================== */}
-      <div
-        className="pb-safe fixed right-0 bottom-0 left-0 z-30"
-        style={{
-          backgroundColor: 'var(--bg-glass)',
-          borderTop: '1px solid var(--border-subtle)',
-          transform: pureMode ? 'translateY(105%)' : 'translateY(0)',
-          opacity: pureMode ? 0 : 1,
-          pointerEvents: pureMode ? 'none' : 'auto',
-        }}
-      >
-        {/* Ultra-thin top progress hairline */}
-        <div className="h-[2px] w-full" style={{backgroundColor: 'var(--border-subtle)'}}>
-          <div
-            className="h-full"
-            style={{width: `${progressPct}%`, backgroundColor: 'var(--accent)'}}
-          />
-        </div>
-
-        <div className="mx-auto flex h-[64px] max-w-4xl items-center justify-between gap-2 px-3 sm:px-6">
-          {/* Left: Voice Switcher Trigger (换声专区) */}
-          <button
-            type="button"
-            onClick={() => setVoiceSheetOpen(true)}
-            aria-label="切换声音与语速"
-            className="flex min-h-[44px] min-w-0 max-w-[34%] items-center gap-2 rounded-xl px-2.5 text-left active:scale-[0.98] sm:max-w-[220px]"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-            }}
-          >
-            {audio.status === 'playing' ? (
-              <div className="flex h-4 w-4 shrink-0 items-center justify-center gap-[2px]">
-                <span
-                  className="voice-bar h-3 w-[2.5px] rounded-full"
-                  style={{backgroundColor: 'var(--accent)', animationDelay: '0ms'}}
-                />
-                <span
-                  className="voice-bar h-4 w-[2.5px] rounded-full"
-                  style={{backgroundColor: 'var(--accent)', animationDelay: '180ms'}}
-                />
-                <span
-                  className="voice-bar h-2.5 w-[2.5px] rounded-full"
-                  style={{backgroundColor: 'var(--accent)', animationDelay: '340ms'}}
-                />
-              </div>
-            ) : (
-              <Headphones className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-            )}
-
-            <div className="min-w-0">
-              <div className="truncate text-xs font-semibold leading-tight">
-                {usingGptSovits ? 'GPT-SoVITS' : activeGeminiVoiceName}
-              </div>
-              <div
-                className="truncate text-[10px] leading-tight tabular-nums"
-                style={{color: 'var(--text-muted)'}}
-              >
-                换声 · {rateText}
-              </div>
-            </div>
-          </button>
-
-          {/* Center: Transport Controls */}
-          <div className="flex items-center gap-1 sm:gap-2">
-            <button
-              type="button"
-              onClick={audio.prevParagraph}
-              disabled={audio.activeParagraph <= 0}
-              aria-label="上一段"
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full disabled:opacity-35"
-              style={{color: 'var(--text-primary)'}}
-            >
-              <SkipBack className="h-5 w-5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={audio.togglePlayPause}
-              aria-label={audio.status === 'playing' ? '暂停朗读' : '开始朗读'}
-              className="flex h-[48px] w-[48px] items-center justify-center rounded-full shadow-md active:scale-95"
-              style={{
-                backgroundColor: 'var(--accent)',
-                color: 'var(--accent-fg)',
-              }}
-            >
-              {audio.status === 'loading' ? (
-                <Loader2 className="h-5 w-5 animate-spin" />
-              ) : audio.status === 'playing' ? (
-                <Pause className="h-5 w-5" />
-              ) : (
-                <Play className="ml-0.5 h-5 w-5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={audio.nextParagraph}
-              disabled={audio.activeParagraph >= activeBook.paragraphs.length - 1}
-              aria-label="下一段"
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full disabled:opacity-35"
-              style={{color: 'var(--text-primary)'}}
-            >
-              <SkipForward className="h-5 w-5" />
-            </button>
-          </div>
-
-          {/* Right: Unified Settings Hub */}
-          <button
-            type="button"
-            onClick={() => openSettingsTab(needsEngineConfig ? 'engine' : 'appearance')}
-            aria-label="打开设置中心"
-            className="flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold active:scale-[0.98]"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <SlidersHorizontal className="h-4 w-4 shrink-0" />
-            <span className="whitespace-nowrap">设置</span>
-          </button>
-        </div>
-      </div>
-
-      {/* =====================================================================
-          Drawers & Bottom Sheets
-         ===================================================================== */}
+      {/* Bookshelf Bottom Sheet */}
       <BottomSheet
         open={shelfOpen}
+        title="我的书架与书签"
+        subtitle="长文正文存放在本地高速数据库，秒开不卡顿"
         onClose={() => setShelfOpen(false)}
-        title="我的书架"
-        subtitle="长文秒切短段 · 阅读进度自动保存"
       >
         <BookshelfPanel
           books={books}
           activeBookId={activeBook.id}
-          progressMap={progressMap}
           playbackRate={settings.playbackRate}
           onSelectBook={handleSelectBook}
           onJumpToBookmark={handleJumpToBookmark}
@@ -1073,34 +1001,38 @@ export default function App() {
         />
       </BottomSheet>
 
+      {/* Voice & 1-Tap Route Quick Switcher Sheet */}
       <VoiceSheet
         open={voiceSheetOpen}
         settings={settings}
         previewingVoiceId={audio.previewingVoiceId}
+        activeNodeLabel={audio.activeNodeLabel}
         onUpdate={updateSettings}
-        onPreviewVoice={(id) => void audio.previewVoice(id)}
-        onOpenEngineSettings={() => openSettingsTab('engine')}
+        onPreviewVoice={(vId) => void audio.previewVoice(vId)}
+        onOpenNodeSettings={openNodeSettings}
         onClose={() => setVoiceSheetOpen(false)}
       />
 
+      {/* Multi-Backend Nodes, Appearance & App Settings Sheet */}
       <SettingsSheet
         open={settingsOpen}
         initialTab={settingsInitialTab}
         settings={settings}
         sleepMinutesRemaining={audio.sleepMinutesRemaining}
-        previewingVoiceId={audio.previewingVoiceId}
         onUpdate={updateSettings}
-        onPreviewVoice={(id) => void audio.previewVoice(id)}
         onSetSleepTimer={audio.setSleepTimer}
         onClose={() => setSettingsOpen(false)}
       />
 
+      {/* Fast Uncontrolled Long-Text Import Sheet */}
       <ImportSheet
         open={importSheetOpen}
         onUnlockAudio={audio.unlockAudioForIOS}
         onImport={handleImportBook}
         onClose={() => setImportSheetOpen(false)}
       />
+
+      {PERF_ENABLED && <DevPerfPanel />}
     </div>
   );
 }

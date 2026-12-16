@@ -5,9 +5,10 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
+  const base = command === 'serve' ? '/' : '/yuejiandan-studio/';
   return {
-    base: '/yuejiandan-studio/',
+    base,
     plugins: [
       react(),
       tailwindcss(),
@@ -15,31 +16,31 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
         manifest: {
-          id: '/yuejiandan-studio/',
+          id: base,
           name: '清韵听书 — 自然女声中文阅读器',
           short_name: '清韵听书',
-          description: '专为 iPhone 优化的极速自然女声中文听书阅读器。',
+          description: '专为 iPhone 优化的极速自然女声中文听书阅读器，支持双电脑与24h云端无感接力。',
           theme_color: '#FAF8F3',
           background_color: '#FAF8F3',
           display: 'standalone',
           orientation: 'portrait-primary',
-          start_url: '/yuejiandan-studio/',
-          scope: '/yuejiandan-studio/',
+          start_url: base,
+          scope: base,
           icons: [
             {
-              src: '/yuejiandan-studio/pwa-192x192.png',
+              src: `${base}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/yuejiandan-studio/pwa-512x512.png',
+              src: `${base}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/yuejiandan-studio/pwa-maskable-512x512.png',
+              src: `${base}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -53,7 +54,7 @@ export default defineConfig(() => {
           clientsClaim: true,
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

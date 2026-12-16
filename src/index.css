@@ -121,8 +121,7 @@ body {
 }
 
 .reader-paragraph-item {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* Subtle custom range slider matching active eye-care theme */

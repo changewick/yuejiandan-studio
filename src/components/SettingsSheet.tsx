@@ -1,102 +1,86 @@
 import React, {useEffect, useState} from 'react';
 import {
-  AlertTriangle,
+  Activity,
   Check,
-  Clock,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
   Copy,
-  Drama,
-  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
-  Minus,
-  Palette,
-  Plus,
-  PlusSquare,
+  Monitor,
+  Moon,
   RefreshCw,
-  Server,
-  Share,
+  ShieldCheck,
   Smartphone,
-  Sparkles,
   Trash2,
-  Volume2,
-  Wand2,
+  Zap,
 } from 'lucide-react';
-import {
-  DEFAULT_GEMINI_STYLE_PROMPT,
-  EYE_CARE_THEMES,
-  GEMINI_TTS_MODELS,
-  READER_FONTS,
-  STYLE_PRESET_CHIPS,
-} from '../data/voices';
-import {usePWAInstall} from '../hooks/usePWAInstall';
+import {EYE_CARE_THEMES, GEMINI_TTS_MODELS, READER_FONTS} from '../data/voices';
 import type {
-  EyeCareThemeId,
-  GptSovitsLang,
-  ReaderFontId,
+  ActiveRouteMode,
+  BackendSlotId,
+  NodeEnginePreference,
   ReaderSettings,
 } from '../types/reader';
 import {clearAudioCache, getAudioCacheStats} from '../utils/audioCache';
+import {resetRouteCooldowns} from '../utils/ttsBackendRouter';
+import {
+  type NodeHealthResult,
+  probeBackendNodeHealth,
+  resetGeminiModelResolutionCache,
+} from '../utils/ttsClient';
 import {BottomSheet} from './BottomSheet';
 
-export type SettingsTab = 'appearance' | 'engine' | 'app';
+export type SettingsTab = 'nodes' | 'appearance' | 'app';
 
 interface SettingsSheetProps {
   open: boolean;
-  initialTab: SettingsTab;
+  initialTab?: SettingsTab;
   settings: ReaderSettings;
   sleepMinutesRemaining: number | null;
-  previewingVoiceId: string | null;
   onUpdate: (patch: Partial<ReaderSettings>) => void;
-  onPreviewVoice: (voiceId: string) => void;
   onSetSleepTimer: (minutes: number | null) => void;
   onClose: () => void;
 }
 
-const SLEEP_OPTIONS: Array<{label: string; value: number | null}> = [
-  {label: '关闭', value: null},
-  {label: '10 分钟', value: 10},
-  {label: '20 分钟', value: 20},
-  {label: '30 分钟', value: 30},
-  {label: '60 分钟', value: 60},
-];
+const OFFICIAL_PWA_URL = 'https://changewick.github.io/yuejiandan-studio/';
 
-const GPTSOVITS_LANG_OPTIONS: Array<{value: GptSovitsLang; label: string}> = [
-  {value: 'zh', label: '中文 (zh)'},
-  {value: 'yue', label: '粤语 (yue)'},
-  {value: 'en', label: '英文 (en)'},
-  {value: 'auto', label: '自动 (auto)'},
-];
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  return mb < 0.1 ? '< 0.1 MB' : `${mb.toFixed(1)} MB`;
+}
 
 export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   open,
-  initialTab,
+  initialTab = 'nodes',
   settings,
   sleepMinutesRemaining,
-  previewingVoiceId,
   onUpdate,
-  onPreviewVoice,
   onSetSleepTimer,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
-  const [showApiKey, setShowApiKey] = useState(false);
+  const [probeState, setProbeState] = useState<
+    Partial<Record<BackendSlotId, {loading: boolean; result?: NodeHealthResult}>>
+  >({});
+  const [showGeminiSection, setShowGeminiSection] = useState(
+    () => settings.activeRoute === 'gemini' || settings.geminiDirect.apiKey.trim().length > 0,
+  );
+  const [showApiKeyPlain, setShowApiKeyPlain] = useState(false);
   const [cacheStats, setCacheStats] = useState<{count: number; bytes: number}>({
     count: 0,
     bytes: 0,
   });
-  const [clearingCache, setClearingCache] = useState(false);
-  const [refreshingApp, setRefreshingApp] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [shareHint, setShareHint] = useState<string | null>(null);
-
-  const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
+  const [cacheCleared, setCacheCleared] = useState(false);
 
   useEffect(() => {
     if (open) {
       setActiveTab(initialTab);
-      setShareHint(null);
     }
   }, [open, initialTab]);
 
@@ -105,109 +89,241 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     void getAudioCacheStats().then(setCacheStats);
   }, [open, activeTab]);
 
-  const activeTheme =
-    EYE_CARE_THEMES.find((t) => t.id === settings.theme) ?? EYE_CARE_THEMES[0];
-  const isGeminiMode = settings.ttsMode === 'gemini';
-  const hasGeminiKey = settings.geminiDirect.apiKey.trim().length > 0;
-  const hasGptSovitsUrl = settings.customLocalTts.endpointUrl.trim().length > 0;
-
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const isInAppWebView =
-    /MicroMessenger|QQ\/|Weibo|DingTalk|BytedanceWebview|Aweme|Douyin|AlipayClient|FBAN|FBAV/i.test(
-      ua,
-    );
-  const appUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}${window.location.pathname}`
-      : 'https://changewick.github.io/yuejiandan-studio/';
-
-  const stepFontSize = (delta: number) => {
-    const next = Math.min(28, Math.max(16, settings.fontSize + delta));
-    onUpdate({fontSize: next});
+  const updateBackendNode = (
+    slot: BackendSlotId,
+    patch: Partial<ReaderSettings['backends'][BackendSlotId]>,
+  ) => {
+    resetRouteCooldowns(slot);
+    onUpdate({
+      backends: {
+        ...settings.backends,
+        [slot]: {
+          ...settings.backends[slot],
+          ...patch,
+        },
+      },
+    });
   };
 
-  const stepLineHeight = (delta: number) => {
-    const next = Math.min(
-      2.2,
-      Math.max(1.6, Number((settings.lineHeight + delta).toFixed(1))),
-    );
-    onUpdate({lineHeight: next});
+  const handleProbeNode = async (slot: BackendSlotId) => {
+    const url = settings.backends[slot].endpointUrl;
+    setProbeState((prev) => ({...prev, [slot]: {loading: true}}));
+    const result = await probeBackendNodeHealth(url);
+    if (result.ok) {
+      resetRouteCooldowns(slot);
+    }
+    setProbeState((prev) => ({...prev, [slot]: {loading: false, result}}));
   };
 
-  const handleClearCache = async () => {
-    setClearingCache(true);
+  const handleProbeAllConfigured = async () => {
+    const slots: BackendSlotId[] = ['pc1', 'pc2', 'cloud'];
+    await Promise.all(
+      slots
+        .filter((s) => settings.backends[s].endpointUrl.trim().length > 0)
+        .map((s) => handleProbeNode(s)),
+    );
+  };
+
+  const handleCopyOfficialUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(OFFICIAL_PWA_URL);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2500);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleClearAudioCache = async () => {
     await clearAudioCache();
     setCacheStats({count: 0, bytes: 0});
-    setClearingCache(false);
+    setCacheCleared(true);
+    setTimeout(() => setCacheCleared(false), 2500);
   };
 
   const handleForceRefreshApp = async () => {
-    setRefreshingApp(true);
     try {
       if ('serviceWorker' in navigator) {
         const regs = await navigator.serviceWorker.getRegistrations();
         await Promise.all(regs.map((r) => r.unregister()));
       }
-      if ('caches' in window) {
-        const keys = await caches.keys();
-        await Promise.all(keys.map((k) => caches.delete(k)));
-      }
     } catch {
       // ignore
-    } finally {
-      window.location.reload();
     }
+    window.location.reload();
   };
 
-  const handleCopyUrl = async () => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(appUrl);
-      } else {
-        const input = document.createElement('input');
-        input.value = appUrl;
-        document.body.appendChild(input);
-        input.select();
-        document.execCommand('copy');
-        input.remove();
-      }
-      setCopiedUrl(true);
-      setTimeout(() => setCopiedUrl(false), 2200);
-    } catch {
-      setShareHint(`请手动长按复制网址：${appUrl}`);
-    }
-  };
+  const routeChoices: Array<{id: ActiveRouteMode; label: string; desc: string}> = [
+    {id: 'auto', label: '智能接力', desc: '电脑1 ➔ 电脑2 ➔ 24h云端 自动切换'},
+    {id: 'pc1', label: '优先电脑 1', desc: '主力电脑开机优先用它'},
+    {id: 'pc2', label: '优先电脑 2', desc: '备用电脑开机优先用它'},
+    {id: 'cloud', label: '24h 云端', desc: '电脑全关也能全天秒读'},
+    {id: 'gemini', label: 'Gemini 本地', desc: '仅用本机浏览器 Key'},
+  ];
 
-  const handleTriggerSystemShare = async () => {
-    setShareHint(null);
-    if (isInstallable) {
-      const ok = await install();
-      if (ok) return;
-    }
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      try {
-        await navigator.share({
-          title: '清韵听书',
-          text: '清韵听书 — 添加到主屏幕作为独立听书 App',
-          url: appUrl,
-        });
-        setShareHint('如果系统分享弹窗里没有「添加到主屏幕」，请点 Safari 浏览器最底部工具栏的分享箭头。');
-      } catch (err) {
-        if ((err as {name?: string})?.name !== 'AbortError') {
-          setShareHint('请直接点击苹果 Safari 最底部工具栏的「分享（方框向上箭头）」图标添加。');
-        }
-      }
-    } else {
-      setShareHint('当前浏览器不支持网页调起系统分享，请点击下方一键复制网址，用系统 Safari 打开。');
-    }
+  const renderNodeCard = (
+    slot: BackendSlotId,
+    badge: string,
+    placeholder: string,
+    helperTip: string,
+    icon: React.ReactNode,
+  ) => {
+    const node = settings.backends[slot];
+    const probe = probeState[slot];
+    const hasUrl = node.endpointUrl.trim().length > 0;
+    const isPc = slot === 'pc1' || slot === 'pc2';
+
+    return (
+      <div
+        key={slot}
+        className="space-y-3 rounded-2xl p-4"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          border: '1px solid var(--border-subtle)',
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent)',
+              }}
+            >
+              {icon}
+            </span>
+            <input
+              type="text"
+              value={node.name}
+              onChange={(e) => updateBackendNode(slot, {name: e.target.value})}
+              aria-label={`${badge} 备注名称`}
+              className="min-w-0 flex-1 bg-transparent text-sm font-semibold outline-none"
+              style={{color: 'var(--text-primary)'}}
+            />
+          </div>
+
+          <span
+            className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+            style={{
+              backgroundColor: hasUrl ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+              color: hasUrl ? 'var(--accent)' : 'var(--text-muted)',
+            }}
+          >
+            {hasUrl ? badge : '未填写'}
+          </span>
+        </div>
+
+        <div className="space-y-1.5">
+          <input
+            type="url"
+            inputMode="url"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            placeholder={placeholder}
+            value={node.endpointUrl}
+            onChange={(e) => updateBackendNode(slot, {endpointUrl: e.target.value})}
+            className="min-h-[42px] w-full rounded-xl px-3 text-xs outline-none"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-primary)',
+              border: '1px solid var(--border-strong)',
+            }}
+          />
+          <p className="text-[11px] leading-relaxed" style={{color: 'var(--text-muted)'}}>
+            {helperTip}
+          </p>
+        </div>
+
+        {isPc && (
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span style={{color: 'var(--text-secondary)'}}>电脑端音源策略</span>
+            <select
+              value={node.preferredEngine}
+              onChange={(e) =>
+                updateBackendNode(slot, {
+                  preferredEngine: e.target.value as NodeEnginePreference,
+                })
+              }
+              className="min-h-[34px] rounded-xl px-2.5 text-xs outline-none"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-strong)',
+              }}
+            >
+              <option value="auto">智能（开显卡用显卡，否则极速晓晓）</option>
+              <option value="edge">仅内置极速女声（免显卡 0.3秒）</option>
+              <option value="gpu">强制本地 4060 显卡模型</option>
+            </select>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="flex items-center gap-1.5 text-xs">
+            {probe?.result ? (
+              <span
+                className="font-medium"
+                style={{
+                  color: probe.result.ok ? '#1f7a4c' : '#b43c2f',
+                }}
+              >
+                {probe.result.ok ? '🟢 ' : '🔴 '}
+                {probe.result.message}
+                {probe.result.engineLabel ? ` (${probe.result.engineLabel})` : ''}
+              </span>
+            ) : (
+              <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                {hasUrl ? '可点右侧测试延迟' : '电脑双击启动后扫码即可自动填入'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {hasUrl && (
+              <button
+                type="button"
+                onClick={() => updateBackendNode(slot, {endpointUrl: ''})}
+                className="min-h-[34px] rounded-xl px-2.5 text-xs active:opacity-80"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-muted)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                清空
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!hasUrl || probe?.loading}
+              onClick={() => void handleProbeNode(slot)}
+              className="flex min-h-[34px] items-center gap-1.5 rounded-xl px-3 text-xs font-medium disabled:opacity-45 active:opacity-85"
+              style={{
+                backgroundColor: 'var(--accent)',
+                color: 'var(--accent-fg)',
+              }}
+            >
+              {probe?.loading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Activity className="h-3.5 w-3.5" />
+              )}
+              <span>检测连接</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   return (
     <BottomSheet
       open={open}
+      title="节点与阅读设置"
+      subtitle="双电脑扫码即连 · 24h 云端永不断线"
       onClose={onClose}
-      title="设置中心"
-      subtitle="护眼外观 · 引擎与 Key · 添加到桌面 App"
     >
       <div className="space-y-5">
         {/* Top 3-Tab Switcher */}
@@ -220,114 +336,366 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
         >
           {(
             [
-              {id: 'appearance', label: '外观与阅读', icon: Palette},
-              {id: 'engine', label: '引擎与 Key', icon: KeyRound},
-              {id: 'app', label: '桌面与缓存', icon: Smartphone},
+              {id: 'nodes', label: '节点与双电脑'},
+              {id: 'appearance', label: '外观与阅读'},
+              {id: 'app', label: '桌面与缓存'},
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.id;
-            const Icon = tab.icon;
             return (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className="flex min-h-[42px] items-center justify-center gap-1 rounded-xl px-1.5 text-xs font-semibold whitespace-nowrap"
+                className="min-h-[38px] rounded-xl text-xs font-semibold active:scale-[0.99]"
                 style={{
-                  backgroundColor: active ? 'var(--accent)' : 'transparent',
-                  color: active ? 'var(--accent-fg)' : 'var(--text-secondary)',
+                  backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                  color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                  boxShadow: active ? '0 1px 4px rgba(0,0,0,0.06)' : 'none',
                 }}
               >
-                <Icon className="h-3.5 w-3.5 shrink-0" />
-                <span>{tab.label}</span>
+                {tab.label}
               </button>
             );
           })}
         </div>
 
-        {/* ================================================================
-            TAB 1: Appearance, Typography, Screenplay Mode & Sleep Timer
-           ================================================================ */}
-        {activeTab === 'appearance' && (
-          <div className="space-y-5">
-            {/* Eye-care color themes */}
-            <section>
-              <div className="mb-2.5 flex items-baseline justify-between gap-2">
-                <h3 className="text-sm font-semibold">护眼配色</h3>
-                <span className="text-xs" style={{color: 'var(--text-muted)'}}>
-                  {activeTheme.hint}
+        {/* TAB 1: Multi-Backend & Dual-PC Pool */}
+        {activeTab === 'nodes' && (
+          <div className="space-y-4">
+            {/* Simple 3-step operational guide */}
+            <div
+              className="rounded-2xl p-3.5 text-xs leading-relaxed"
+              style={{
+                backgroundColor: 'var(--bg-highlight)',
+                border: '1px solid var(--bg-highlight-ring)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <div className="mb-1 flex items-center justify-between font-semibold">
+                <span>💡 极简操作指引（彻底告别长文断线）</span>
+                <button
+                  type="button"
+                  onClick={() => void handleProbeAllConfigured()}
+                  className="underline"
+                  style={{color: 'var(--accent)'}}
+                >
+                  全部测速
+                </button>
+              </div>
+              <ol className="list-inside list-decimal space-y-0.5 text-[11px]" style={{color: 'var(--text-secondary)'}}>
+                <li>
+                  <strong>双电脑免手输</strong>：在任意 Windows 电脑打开 <code>pc-backend</code> 文件夹，双击{' '}
+                  <code>双击一键启动后端.bat</code>，手机相机扫屏幕二维码即自动绑定！
+                </li>
+                <li>
+                  <strong>24h 关机照样读</strong>：填入免费 Cloudflare Worker 云端地址，两台电脑全关也能全天秒读。
+                </li>
+                <li>
+                  <strong>无感自动接力</strong>：保持下方「智能接力」开启，电脑 1 关机 3 秒内自动切电脑 2 或云端，听书不中断。
+                </li>
+              </ol>
+            </div>
+
+            {/* Route Priority Selector & Auto-Failover Switch */}
+            <section
+              className="space-y-3 rounded-2xl p-4"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">首选朗读通道</span>
+                <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                  音色弹窗也可一键切
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                {EYE_CARE_THEMES.map((theme) => {
-                  const selected = settings.theme === theme.id;
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                {routeChoices.map((item) => {
+                  const selected = settings.activeRoute === item.id;
                   return (
                     <button
-                      key={theme.id}
+                      key={item.id}
                       type="button"
-                      onClick={() => onUpdate({theme: theme.id as EyeCareThemeId})}
-                      className="flex min-h-[62px] flex-col items-start justify-between rounded-xl p-3 text-left active:scale-[0.98]"
+                      onClick={() => {
+                        resetRouteCooldowns();
+                        onUpdate({activeRoute: item.id});
+                      }}
+                      className="flex flex-col items-start rounded-xl px-3 py-2 text-left active:scale-[0.99]"
                       style={{
-                        backgroundColor: theme.swatchBg,
-                        color: theme.swatchText,
+                        backgroundColor: selected ? 'var(--accent)' : 'var(--bg-elevated)',
+                        color: selected ? 'var(--accent-fg)' : 'var(--text-primary)',
                         border: selected
-                          ? '2px solid var(--accent)'
-                          : `1px solid ${theme.swatchBorder}`,
+                          ? '1px solid var(--accent)'
+                          : '1px solid var(--border-subtle)',
                       }}
                     >
-                      <div className="flex w-full items-center justify-between">
-                        <span className="text-sm font-medium">{theme.name}</span>
-                        {selected && (
-                          <Check
-                            className="h-4 w-4 shrink-0"
-                            style={{color: theme.isDark ? '#C78A68' : '#8C4A32'}}
-                          />
-                        )}
+                      <div className="flex items-center gap-1 text-xs font-semibold">
+                        {item.id === 'auto' && <Zap className="h-3.5 w-3.5" />}
+                        <span>{item.label}</span>
                       </div>
-                      <span className="text-[11px] opacity-75">静读护眼</span>
+                      <span
+                        className="mt-0.5 text-[10px] leading-tight"
+                        style={{
+                          color: selected ? 'var(--accent-fg)' : 'var(--text-muted)',
+                          opacity: selected ? 0.9 : 1,
+                        }}
+                      >
+                        {item.desc}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3 pt-1">
+                <div>
+                  <div className="text-xs font-semibold">断线自动无感接力</div>
+                  <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                    当前电脑关机或超时，3 秒内自动切另一台电脑或 24h 云端继续读
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.autoFailover}
+                  onChange={(e) => onUpdate({autoFailover: e.target.checked})}
+                  className="h-5 w-5 accent-[var(--accent)]"
+                />
+              </label>
+            </section>
+
+            {/* 3 Node Slot Cards: PC 1, PC 2, 24h Cloud */}
+            {renderNodeCard(
+              'pc1',
+              '主力电脑',
+              'https://xxxx.trycloudflare.com（扫码自动填入）',
+              '推荐绑定你的 4060 主力电脑：免装模型即有 0.3 秒神经网络女声；若本机开了 GPT-SoVITS(9880) 会自动桥接显卡音色。',
+              <Monitor className="h-4 w-4" />,
+            )}
+
+            {renderNodeCard(
+              'pc2',
+              '备用电脑',
+              'https://yyyy.trycloudflare.com（扫码自动填入）',
+              '绑定第二台 Windows 电脑。主力机没开或切走时，一键或自动接力到这台电脑。',
+              <Monitor className="h-4 w-4" />,
+            )}
+
+            {renderNodeCard(
+              'cloud',
+              '24h 在线',
+              'https://qingyun-tts.你的名字.workers.dev',
+              '零密钥 24 小时免费云端（每天 10 万次免费额度，无 3 次/分钟限制），两台电脑都不开也能随时畅听 5 万字长文。',
+              <Cloud className="h-4 w-4" />,
+            )}
+
+            {/* Optional Local-Only Gemini Direct Backup */}
+            <div
+              className="rounded-2xl p-4"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setShowGeminiSection((v) => !v)}
+                className="flex w-full items-center justify-between text-left"
+              >
+                <div className="flex items-center gap-2">
+                  <KeyRound className="h-4 w-4" style={{color: 'var(--accent)'}} />
+                  <div>
+                    <div className="text-xs font-semibold">
+                      可选备用：浏览器本地 Gemini API Key
+                    </div>
+                    <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                      仅保存在手机本地浏览器，绝不上传服务器（注：免费层限 3 次/分钟）
+                    </div>
+                  </div>
+                </div>
+                {showGeminiSection ? (
+                  <ChevronUp className="h-4 w-4" style={{color: 'var(--text-muted)'}} />
+                ) : (
+                  <ChevronDown className="h-4 w-4" style={{color: 'var(--text-muted)'}} />
+                )}
+              </button>
+
+              {showGeminiSection && (
+                <div className="mt-3.5 space-y-3 border-t pt-3" style={{borderColor: 'var(--border-subtle)'}}>
+                  <div
+                    className="flex items-start gap-2 rounded-xl p-2.5 text-[11px]"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
+                    <span>
+                      隐私保护：此处填写的 Key 仅存于你当前 Safari 的 <code>localStorage</code>，不会进入任何代码库或云端节点。读长篇小说建议优先用上方电脑或 24h 云端节点以避免 Google 429 限流。
+                    </span>
+                  </div>
+
+                  <div className="relative">
+                    <input
+                      type={showApiKeyPlain ? 'text' : 'password'}
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      placeholder="粘贴 AIza... 开头的 Gemini API Key（可留空）"
+                      value={settings.geminiDirect.apiKey}
+                      onChange={(e) => {
+                        resetGeminiModelResolutionCache();
+                        resetRouteCooldowns('gemini');
+                        onUpdate({
+                          geminiDirect: {
+                            ...settings.geminiDirect,
+                            apiKey: e.target.value,
+                          },
+                        });
+                      }}
+                      className="min-h-[42px] w-full rounded-xl pr-10 pl-3 text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-primary)',
+                        border: '1px solid var(--border-strong)',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKeyPlain((v) => !v)}
+                      aria-label={showApiKeyPlain ? '隐藏密钥' : '显示密钥'}
+                      className="absolute inset-y-0 right-2 flex items-center px-1.5"
+                      style={{color: 'var(--text-muted)'}}
+                    >
+                      {showApiKeyPlain ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
+                      Gemini TTS 模型
+                    </label>
+                    <select
+                      value={settings.geminiDirect.model}
+                      onChange={(e) => {
+                        resetGeminiModelResolutionCache();
+                        onUpdate({
+                          geminiDirect: {
+                            ...settings.geminiDirect,
+                            model: e.target.value as ReaderSettings['geminiDirect']['model'],
+                          },
+                        });
+                      }}
+                      className="min-h-[38px] w-full rounded-xl px-3 text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-primary)',
+                        border: '1px solid var(--border-strong)',
+                      }}
+                    >
+                      {GEMINI_TTS_MODELS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} — {m.hint}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
+                      朗读风格提示词（Style）
+                    </label>
+                    <input
+                      type="text"
+                      value={settings.geminiDirect.stylePrompt}
+                      onChange={(e) =>
+                        onUpdate({
+                          geminiDirect: {
+                            ...settings.geminiDirect,
+                            stylePrompt: e.target.value,
+                          },
+                        })
+                      }
+                      className="min-h-[38px] w-full rounded-xl px-3 text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-primary)',
+                        border: '1px solid var(--border-strong)',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: Appearance & Reading Experience */}
+        {activeTab === 'appearance' && (
+          <div className="space-y-5">
+            {/* Eye-care themes */}
+            <section>
+              <div className="mb-2 text-xs font-semibold" style={{color: 'var(--text-secondary)'}}>
+                护眼主题
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {EYE_CARE_THEMES.map((t) => {
+                  const active = settings.theme === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => onUpdate({theme: t.id})}
+                      className="flex min-h-[48px] items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-semibold active:scale-[0.98]"
+                      style={{
+                        backgroundColor: t.swatchBg,
+                        color: t.swatchText,
+                        border: active
+                          ? '2px solid var(--accent)'
+                          : `1px solid ${t.swatchBorder}`,
+                      }}
+                    >
+                      <span>{t.name}</span>
+                      {active && <Check className="h-4 w-4 shrink-0" />}
                     </button>
                   );
                 })}
               </div>
             </section>
 
-            {/* Font family switcher */}
+            {/* Native System Fonts */}
             <section>
-              <div className="mb-2.5 flex items-baseline justify-between gap-2">
-                <h3 className="text-sm font-semibold">中文字体（系统原生秒开）</h3>
+              <div className="mb-2 text-xs font-semibold" style={{color: 'var(--text-secondary)'}}>
+                原生排版字体（零网络加载阻塞）
               </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                {READER_FONTS.map((font) => {
-                  const selected = settings.font === font.id;
+              <div className="grid grid-cols-2 gap-2">
+                {READER_FONTS.map((f) => {
+                  const active = settings.font === f.id;
                   return (
                     <button
-                      key={font.id}
+                      key={f.id}
                       type="button"
-                      onClick={() => onUpdate({font: font.id as ReaderFontId})}
-                      className="flex min-h-[68px] flex-col justify-between rounded-xl px-3.5 py-2.5 text-left active:scale-[0.99]"
+                      onClick={() => onUpdate({font: f.id})}
+                      className="flex flex-col items-start rounded-xl px-3.5 py-2.5 text-left active:scale-[0.98]"
                       style={{
-                        backgroundColor: selected ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                        border: selected
+                        backgroundColor: active ? 'var(--bg-highlight)' : 'var(--bg-surface)',
+                        border: active
                           ? '1.5px solid var(--accent)'
                           : '1px solid var(--border-subtle)',
                       }}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium" style={{color: 'var(--text-secondary)'}}>
-                          {font.name}
-                        </span>
-                        {selected && (
-                          <Check className="h-3.5 w-3.5 shrink-0" style={{color: 'var(--accent)'}} />
-                        )}
-                      </div>
-                      <div
-                        className="mt-1 text-lg font-medium tracking-wide"
-                        style={{fontFamily: font.family, color: 'var(--text-primary)'}}
-                      >
-                        {font.preview}
-                      </div>
+                      <span className="text-sm font-semibold" style={{fontFamily: f.family}}>
+                        {f.name} · {f.preview}
+                      </span>
+                      <span className="mt-0.5 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                        {f.scene}
+                      </span>
                     </button>
                   );
                 })}
@@ -343,206 +711,137 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               }}
             >
               <div>
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-sm font-medium">字号大小</span>
-                  <span className="tabular-nums text-xs font-medium" style={{color: 'var(--text-secondary)'}}>
+                <div className="mb-1.5 flex justify-between text-xs">
+                  <span className="font-medium">字号大小</span>
+                  <span className="tabular-nums font-semibold" style={{color: 'var(--accent)'}}>
                     {settings.fontSize} px
                   </span>
                 </div>
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => stepFontSize(-1)}
-                    disabled={settings.fontSize <= 16}
-                    aria-label="减小字号"
-                    className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    <Minus className="h-4 w-4" />
-                  </button>
-                  <input
-                    type="range"
-                    min={16}
-                    max={28}
-                    step={1}
-                    value={settings.fontSize}
-                    onChange={(e) => onUpdate({fontSize: Number(e.target.value)})}
-                    aria-label="字号滑块"
-                    className="reader-slider flex-1"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => stepFontSize(1)}
-                    disabled={settings.fontSize >= 28}
-                    aria-label="增大字号"
-                    className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    <Plus className="h-4 w-4" />
-                  </button>
-                </div>
+                <input
+                  type="range"
+                  min={16}
+                  max={28}
+                  step={1}
+                  value={settings.fontSize}
+                  onChange={(e) => onUpdate({fontSize: Number(e.target.value)})}
+                  className="reader-slider w-full"
+                />
               </div>
 
-              <div className="h-px w-full" style={{backgroundColor: 'var(--border-subtle)'}} />
-
               <div>
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-sm font-medium">行距留白</span>
-                  <span className="tabular-nums text-xs font-medium" style={{color: 'var(--text-secondary)'}}>
+                <div className="mb-1.5 flex justify-between text-xs">
+                  <span className="font-medium">行距松紧</span>
+                  <span className="tabular-nums font-semibold" style={{color: 'var(--accent)'}}>
                     {settings.lineHeight.toFixed(1)} 倍
                   </span>
                 </div>
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => stepLineHeight(-0.1)}
-                    disabled={settings.lineHeight <= 1.6}
-                    aria-label="减小行距"
-                    className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    <Minus className="h-4 w-4" />
-                  </button>
-                  <input
-                    type="range"
-                    min={1.6}
-                    max={2.2}
-                    step={0.1}
-                    value={settings.lineHeight}
-                    onChange={(e) => onUpdate({lineHeight: Number(e.target.value)})}
-                    aria-label="行距滑块"
-                    className="reader-slider flex-1"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => stepLineHeight(0.1)}
-                    disabled={settings.lineHeight >= 2.2}
-                    aria-label="增大行距"
-                    className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    <Plus className="h-4 w-4" />
-                  </button>
-                </div>
+                <input
+                  type="range"
+                  min={1.6}
+                  max={2.2}
+                  step={0.1}
+                  value={settings.lineHeight}
+                  onChange={(e) => onUpdate({lineHeight: Number(e.target.value)})}
+                  className="reader-slider w-full"
+                />
               </div>
             </section>
 
-            {/* Screenplay Mode & Auto-scroll */}
-            <section className="space-y-2.5">
-              <div
-                className="flex items-center justify-between gap-4 rounded-2xl px-4 py-3.5"
-                style={{
-                  backgroundColor: settings.scriptMode ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                  border: settings.scriptMode
-                    ? '1px solid var(--bg-highlight-ring)'
-                    : '1px solid var(--border-subtle)',
-                }}
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <Drama className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                    <p className="text-sm font-semibold">剧本情绪演绎模式</p>
-                  </div>
-                  <p className="mt-0.5 text-xs" style={{color: 'var(--text-secondary)'}}>
-                    自动把（轻叹）（低声）（停顿）转化为真实语气与停顿，不念括号文字
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={settings.scriptMode}
-                  aria-label="切换剧本模式"
-                  onClick={() => onUpdate({scriptMode: !settings.scriptMode})}
-                  className="relative flex h-7 w-12 shrink-0 items-center rounded-full p-0.5"
-                  style={{
-                    backgroundColor: settings.scriptMode ? 'var(--accent)' : 'var(--border-strong)',
-                  }}
-                >
-                  <span
-                    className="block h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150"
-                    style={{
-                      transform: settings.scriptMode ? 'translateX(20px)' : 'translateX(0px)',
-                    }}
-                  />
-                </button>
-              </div>
-
-              <div
-                className="flex items-center justify-between gap-4 rounded-2xl px-4 py-3.5"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  border: '1px solid var(--border-subtle)',
-                }}
-              >
+            {/* Reading switches */}
+            <section
+              className="space-y-3 rounded-2xl p-4"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <label className="flex cursor-pointer items-center justify-between gap-3">
                 <div>
-                  <p className="text-sm font-medium">朗读时自动滚动居中</p>
-                  <p className="mt-0.5 text-xs" style={{color: 'var(--text-muted)'}}>
-                    随女声朗读进度自动跟随当前段落
-                  </p>
+                  <div className="text-xs font-semibold">朗读时自动跟随滚动</div>
+                  <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                    手指主动滑动翻阅时会自动礼让 4 秒不抢屏
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={settings.autoScroll}
-                  onClick={() => onUpdate({autoScroll: !settings.autoScroll})}
-                  className="relative flex h-7 w-12 shrink-0 items-center rounded-full p-0.5"
-                  style={{
-                    backgroundColor: settings.autoScroll ? 'var(--accent)' : 'var(--border-strong)',
-                  }}
-                >
-                  <span
-                    className="block h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150"
-                    style={{
-                      transform: settings.autoScroll ? 'translateX(20px)' : 'translateX(0px)',
-                    }}
-                  />
-                </button>
-              </div>
+                <input
+                  type="checkbox"
+                  checked={settings.autoScroll}
+                  onChange={(e) => onUpdate({autoScroll: e.target.checked})}
+                  className="h-5 w-5 accent-[var(--accent)]"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold">剧本智能演绎模式</div>
+                  <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                    自动识别（轻笑）[停顿 2秒] 等舞台提示，只读台词不读括号说明
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.scriptMode}
+                  onChange={(e) => onUpdate({scriptMode: e.target.checked})}
+                  className="h-5 w-5 accent-[var(--accent)]"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold">打开书籍静默预热首句</div>
+                  <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                    点播放即刻出声，减少首句等待
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.autoWarmup}
+                  onChange={(e) => onUpdate({autoWarmup: e.target.checked})}
+                  className="h-5 w-5 accent-[var(--accent)]"
+                />
+              </label>
             </section>
 
             {/* Sleep timer */}
-            <section>
-              <div className="mb-2.5 flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Clock className="h-4 w-4" style={{color: 'var(--text-secondary)'}} />
-                  <h3 className="text-sm font-semibold">睡前定时关闭</h3>
-                </div>
+            <section
+              className="rounded-2xl p-4"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div className="mb-2.5 flex items-center justify-between text-xs">
+                <span className="flex items-center gap-1.5 font-semibold">
+                  <Moon className="h-3.5 w-3.5" style={{color: 'var(--accent)'}} />
+                  睡前定时关闭
+                </span>
                 {sleepMinutesRemaining !== null && (
-                  <span className="tabular-nums text-xs font-medium" style={{color: 'var(--accent)'}}>
-                    剩余约 {sleepMinutesRemaining} 分钟
+                  <span className="font-semibold" style={{color: 'var(--accent)'}}>
+                    剩余 {sleepMinutesRemaining} 分钟
                   </span>
                 )}
               </div>
-              <div className="grid grid-cols-5 gap-1.5">
-                {SLEEP_OPTIONS.map((opt) => {
+              <div className="grid grid-cols-4 gap-1.5">
+                {[
+                  {label: '不开启', val: null},
+                  {label: '15 分钟', val: 15},
+                  {label: '30 分钟', val: 30},
+                  {label: '60 分钟', val: 60},
+                ].map((opt) => {
                   const active =
-                    (opt.value === null && sleepMinutesRemaining === null) ||
-                    (opt.value !== null &&
-                      sleepMinutesRemaining !== null &&
-                      sleepMinutesRemaining <= opt.value &&
-                      sleepMinutesRemaining > opt.value - 10);
+                    (opt.val === null && sleepMinutesRemaining === null) ||
+                    (opt.val !== null && sleepMinutesRemaining === opt.val);
                   return (
                     <button
                       key={opt.label}
                       type="button"
-                      onClick={() => onSetSleepTimer(opt.value)}
-                      className="min-h-[42px] rounded-xl px-1 text-xs font-medium whitespace-nowrap"
+                      onClick={() => onSetSleepTimer(opt.val)}
+                      className="min-h-[36px] rounded-xl text-xs font-medium active:scale-[0.98]"
                       style={{
-                        backgroundColor: active ? 'var(--accent)' : 'var(--bg-surface)',
+                        backgroundColor: active ? 'var(--accent)' : 'var(--bg-elevated)',
                         color: active ? 'var(--accent-fg)' : 'var(--text-primary)',
-                        border: active ? '1px solid var(--accent)' : '1px solid var(--border-subtle)',
+                        border: active
+                          ? '1px solid var(--accent)'
+                          : '1px solid var(--border-subtle)',
                       }}
                     >
                       {opt.label}
@@ -554,611 +853,9 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           </div>
         )}
 
-        {/* ================================================================
-            TAB 2: Engine & API Key (Gemini Direct vs GPT-SoVITS)
-           ================================================================ */}
-        {activeTab === 'engine' && (
-          <div className="space-y-5">
-            {/* Two-Mode Pure-Frontend Engine Switcher */}
-            <div
-              className="grid grid-cols-2 gap-1.5 rounded-2xl p-1"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--border-subtle)',
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => onUpdate({ttsMode: 'gemini'})}
-                className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold whitespace-nowrap"
-                style={{
-                  backgroundColor: isGeminiMode ? 'var(--accent)' : 'transparent',
-                  color: isGeminiMode ? 'var(--accent-fg)' : 'var(--text-secondary)',
-                }}
-              >
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                <span>Gemini 免费直连</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onUpdate({ttsMode: 'gptsovits'})}
-                className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold whitespace-nowrap"
-                style={{
-                  backgroundColor: !isGeminiMode ? 'var(--accent)' : 'transparent',
-                  color: !isGeminiMode ? 'var(--accent-fg)' : 'var(--text-secondary)',
-                }}
-              >
-                <Server className="h-3.5 w-3.5 shrink-0" />
-                <span>本地 GPT-SoVITS</span>
-              </button>
-            </div>
-
-            {isGeminiMode ? (
-              <>
-                {/* API Key & Model Config Card */}
-                <section
-                  className="space-y-3.5 rounded-2xl p-4"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    border: hasGeminiKey
-                      ? '1px solid var(--border-subtle)'
-                      : '1.5px solid var(--accent)',
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <KeyRound className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                      <h3 className="text-sm font-semibold">Gemini API Key（仅存本机）</h3>
-                    </div>
-                    <a
-                      href="https://aistudio.google.com/apikey"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 text-xs font-medium whitespace-nowrap"
-                      style={{color: 'var(--accent)'}}
-                    >
-                      <span>免费获取</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  </div>
-
-                  <div className="relative">
-                    <input
-                      id="gemini-api-key"
-                      type={showApiKey ? 'text' : 'password'}
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={settings.geminiDirect.apiKey}
-                      onChange={(e) =>
-                        onUpdate({
-                          geminiDirect: {
-                            ...settings.geminiDirect,
-                            apiKey: e.target.value,
-                          },
-                        })
-                      }
-                      placeholder="粘贴 AIza... 密钥（保存在浏览器 localStorage，不上传第三方）"
-                      className="w-full rounded-xl py-2.5 pr-11 pl-3 text-xs outline-none sm:text-sm"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-strong)',
-                        color: 'var(--text-primary)',
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowApiKey((v) => !v)}
-                      aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
-                      className="absolute top-1/2 right-1.5 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg"
-                      style={{color: 'var(--text-muted)'}}
-                    >
-                      {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    </button>
-                  </div>
-
-                  {/* Model Selector */}
-                  <div>
-                    <span
-                      className="mb-1.5 block text-xs font-medium"
-                      style={{color: 'var(--text-secondary)'}}
-                    >
-                      TTS 语音模型（默认 3.8 Lite 速度最快）
-                    </span>
-                    <div className="space-y-2">
-                      {GEMINI_TTS_MODELS.map((m) => {
-                        const active = settings.geminiDirect.model === m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() =>
-                              onUpdate({
-                                geminiDirect: {...settings.geminiDirect, model: m.id},
-                              })
-                            }
-                            className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left"
-                            style={{
-                              backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                              border: active
-                                ? '1.5px solid var(--accent)'
-                                : '1px solid var(--border-subtle)',
-                            }}
-                          >
-                            <div className="min-w-0">
-                              <div className="truncate text-xs font-semibold">{m.label}</div>
-                              <div className="mt-0.5 text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                {m.hint}
-                              </div>
-                            </div>
-                            {active && (
-                              <Check className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </section>
-
-                {/* Style Prompt Section */}
-                <section
-                  className="space-y-2.5 rounded-2xl p-4"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <Wand2 className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                      <label htmlFor="gemini-style-prompt" className="text-sm font-semibold">
-                        朗读风格提示词（style）
-                      </label>
-                    </div>
-                    {settings.geminiDirect.stylePrompt !== DEFAULT_GEMINI_STYLE_PROMPT && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdate({
-                            geminiDirect: {
-                              ...settings.geminiDirect,
-                              stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
-                            },
-                          })
-                        }
-                        className="text-xs font-medium whitespace-nowrap"
-                        style={{color: 'var(--accent)'}}
-                      >
-                        恢复默认
-                      </button>
-                    )}
-                  </div>
-
-                  <textarea
-                    id="gemini-style-prompt"
-                    rows={2}
-                    value={settings.geminiDirect.stylePrompt}
-                    onChange={(e) =>
-                      onUpdate({
-                        geminiDirect: {
-                          ...settings.geminiDirect,
-                          stylePrompt: e.target.value,
-                        },
-                      })
-                    }
-                    placeholder={DEFAULT_GEMINI_STYLE_PROMPT}
-                    className="w-full rounded-xl px-3 py-2 text-xs leading-relaxed outline-none sm:text-sm"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-
-                  <div className="flex flex-wrap gap-1.5">
-                    {STYLE_PRESET_CHIPS.map((preset) => {
-                      const active = settings.geminiDirect.stylePrompt.trim() === preset.prompt;
-                      return (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() =>
-                            onUpdate({
-                              geminiDirect: {
-                                ...settings.geminiDirect,
-                                stylePrompt: preset.prompt,
-                              },
-                            })
-                          }
-                          className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium"
-                          style={{
-                            backgroundColor: active ? 'var(--accent)' : 'var(--bg-elevated)',
-                            color: active ? 'var(--accent-fg)' : 'var(--text-secondary)',
-                            border: active
-                              ? '1px solid var(--accent)'
-                              : '1px solid var(--border-subtle)',
-                          }}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-
-                {/* Voice warmth / pitch fine tuning */}
-                <section
-                  className="rounded-2xl p-4"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-sm font-medium">声线温润度微调</span>
-                    <span className="tabular-nums text-xs" style={{color: 'var(--text-secondary)'}}>
-                      {settings.pitchOffset === 0
-                        ? '标准调校'
-                        : settings.pitchOffset > 0
-                          ? `更轻柔明亮 (+${settings.pitchOffset})`
-                          : `更低沉醇厚 (${settings.pitchOffset})`}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={-6}
-                    max={6}
-                    step={1}
-                    value={settings.pitchOffset}
-                    onChange={(e) => onUpdate({pitchOffset: Number(e.target.value)})}
-                    aria-label="声线温润度微调"
-                    className="reader-slider w-full"
-                  />
-                  <div className="mt-1.5 flex justify-between text-[11px]" style={{color: 'var(--text-muted)'}}>
-                    <span>醇厚沉稳</span>
-                    <span>默认</span>
-                    <span>轻盈年轻</span>
-                  </div>
-                </section>
-              </>
-            ) : (
-              /* Custom Local GPT-SoVITS Config */
-              <section
-                className="space-y-3.5 rounded-2xl p-4"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  border: hasGptSovitsUrl
-                    ? '1px solid var(--border-subtle)'
-                    : '1.5px solid var(--accent)',
-                }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Server className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                    <h3 className="text-sm font-semibold">自定义本地 GPT-SoVITS 接口</h3>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onPreviewVoice('gptsovits-preview')}
-                    className="flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs font-medium whitespace-nowrap"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                      color: 'var(--accent)',
-                    }}
-                  >
-                    {previewingVoiceId === 'gptsovits-preview' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Volume2 className="h-3.5 w-3.5" />
-                    )}
-                    <span>{previewingVoiceId === 'gptsovits-preview' ? '测试中' : '试听连接'}</span>
-                  </button>
-                </div>
-
-                <p className="text-xs leading-relaxed" style={{color: 'var(--text-muted)'}}>
-                  兼容 GPT-SoVITS v2/v3 的 <code>/tts</code> 接口。手机从 HTTPS 访问家里 4060 电脑时，请用 Tailscale Serve 暴露 HTTPS 地址并允许 CORS 跨域。
-                </p>
-
-                <div>
-                  <label
-                    htmlFor="gptsovits-endpoint-url"
-                    className="mb-1 block text-xs font-medium"
-                    style={{color: 'var(--text-secondary)'}}
-                  >
-                    接口地址 (Endpoint URL)
-                  </label>
-                  <input
-                    id="gptsovits-endpoint-url"
-                    type="url"
-                    value={settings.customLocalTts.endpointUrl}
-                    onChange={(e) =>
-                      onUpdate({
-                        customLocalTts: {
-                          ...settings.customLocalTts,
-                          endpointUrl: e.target.value,
-                        },
-                      })
-                    }
-                    placeholder="例：https://your-4060.tailnet.ts.net/tts"
-                    className="w-full rounded-xl px-3 py-2.5 text-xs outline-none sm:text-sm"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="gptsovits-ref-audio"
-                    className="mb-1 block text-xs font-medium"
-                    style={{color: 'var(--text-secondary)'}}
-                  >
-                    参考音频路径 (ref_audio_path)
-                  </label>
-                  <input
-                    id="gptsovits-ref-audio"
-                    type="text"
-                    value={settings.customLocalTts.refAudioPath}
-                    onChange={(e) =>
-                      onUpdate({
-                        customLocalTts: {
-                          ...settings.customLocalTts,
-                          refAudioPath: e.target.value,
-                        },
-                      })
-                    }
-                    placeholder="例：D:/GPT-SoVITS/ref/jok_ref.wav"
-                    className="w-full rounded-xl px-3 py-2.5 text-xs outline-none sm:text-sm"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="gptsovits-prompt-text"
-                    className="mb-1 block text-xs font-medium"
-                    style={{color: 'var(--text-secondary)'}}
-                  >
-                    参考文本 (prompt_text)
-                  </label>
-                  <textarea
-                    id="gptsovits-prompt-text"
-                    rows={2}
-                    value={settings.customLocalTts.promptText}
-                    onChange={(e) =>
-                      onUpdate({
-                        customLocalTts: {
-                          ...settings.customLocalTts,
-                          promptText: e.target.value,
-                        },
-                      })
-                    }
-                    placeholder="填写与参考音频对应的那句话"
-                    className="w-full rounded-xl px-3 py-2 text-xs leading-relaxed outline-none sm:text-sm"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label
-                      htmlFor="gptsovits-prompt-lang"
-                      className="mb-1 block text-xs font-medium"
-                      style={{color: 'var(--text-secondary)'}}
-                    >
-                      参考语种 (prompt_lang)
-                    </label>
-                    <select
-                      id="gptsovits-prompt-lang"
-                      value={settings.customLocalTts.promptLang}
-                      onChange={(e) =>
-                        onUpdate({
-                          customLocalTts: {
-                            ...settings.customLocalTts,
-                            promptLang: e.target.value as GptSovitsLang,
-                          },
-                        })
-                      }
-                      className="w-full rounded-xl px-3 py-2.5 text-xs outline-none sm:text-sm"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-strong)',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      {GPTSOVITS_LANG_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="gptsovits-text-lang"
-                      className="mb-1 block text-xs font-medium"
-                      style={{color: 'var(--text-secondary)'}}
-                    >
-                      朗读语种 (text_lang)
-                    </label>
-                    <select
-                      id="gptsovits-text-lang"
-                      value={settings.customLocalTts.textLang}
-                      onChange={(e) =>
-                        onUpdate({
-                          customLocalTts: {
-                            ...settings.customLocalTts,
-                            textLang: e.target.value as GptSovitsLang,
-                          },
-                        })
-                      }
-                      className="w-full rounded-xl px-3 py-2.5 text-xs outline-none sm:text-sm"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-strong)',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      {GPTSOVITS_LANG_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-              </section>
-            )}
-          </div>
-        )}
-
-        {/* ================================================================
-            TAB 3: iPhone Home Screen App Install & Cache/Version Control
-           ================================================================ */}
+        {/* TAB 3: iOS Home Screen App & Cache Management */}
         {activeTab === 'app' && (
-          <div className="space-y-5">
-            {/* iPhone Home Screen App Section */}
-            <section
-              className="space-y-3.5 rounded-2xl p-4"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--border-subtle)',
-              }}
-            >
-              <div className="flex items-center gap-2">
-                <Smartphone className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                <h3 className="text-sm font-semibold">添加到 iPhone 主屏幕变成独立 App</h3>
-              </div>
-
-              {isInstalled ? (
-                <div
-                  className="flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs font-medium"
-                  style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    color: 'var(--accent)',
-                  }}
-                >
-                  <Check className="h-4 w-4 shrink-0" />
-                  <span>当前已作为桌面独立全屏 App 运行。</span>
-                </div>
-              ) : isInAppWebView ? (
-                <div
-                  className="flex items-start gap-2 rounded-xl px-3 py-2.5 text-xs leading-relaxed"
-                  style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    border: '1px solid var(--bg-highlight-ring)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                  <span>
-                    检测到当前处于微信/内置网页中，系统会屏蔽「添加到主屏幕」。请点下方「一键复制网址」，切换到苹果自带 <strong>Safari</strong> 粘贴打开！
-                  </span>
-                </div>
-              ) : null}
-
-              {/* Action buttons */}
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyUrl()}
-                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-strong)',
-                    color: 'var(--accent)',
-                  }}
-                >
-                  {copiedUrl ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-                  <span>{copiedUrl ? '已复制网址' : '一键复制本页网址'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleTriggerSystemShare()}
-                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold"
-                  style={{
-                    backgroundColor: 'var(--accent)',
-                    color: 'var(--accent-fg)',
-                  }}
-                >
-                  <Share className="h-4 w-4" />
-                  <span>{isInstallable ? '立即安装到桌面' : '调起系统分享'}</span>
-                </button>
-              </div>
-
-              {shareHint && (
-                <p
-                  className="rounded-xl px-3 py-2 text-xs leading-relaxed"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {shareHint}
-                </p>
-              )}
-
-              {/* Clear iOS Safari Anti-Pitfall Steps */}
-              <div className="space-y-2.5 pt-1 text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
-                <div className="flex items-start gap-2.5">
-                  <span
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold"
-                    style={{backgroundColor: 'var(--accent)', color: 'var(--accent-fg)'}}
-                  >
-                    1
-                  </span>
-                  <p>
-                    确认处于苹果系统自带的 <strong>Safari</strong> 正常窗口（非微信/非无痕隐私浏览；如果屏幕右下角显示指南针图标，先点它跳到真正的 Safari）。
-                  </p>
-                </div>
-
-                <div className="flex items-start gap-2.5">
-                  <span
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold"
-                    style={{backgroundColor: 'var(--accent)', color: 'var(--accent-fg)'}}
-                  >
-                    2
-                  </span>
-                  <p>
-                    点 Safari 屏幕正下方工具栏的 <strong>「分享」图标（方框向上箭头）</strong>（iOS 26 请先点右下角 <code>⋯</code> 再点分享）。
-                  </p>
-                </div>
-
-                <div className="flex items-start gap-2.5">
-                  <span
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold"
-                    style={{backgroundColor: 'var(--accent)', color: 'var(--accent-fg)'}}
-                  >
-                    3
-                  </span>
-                  <p>
-                    在弹出菜单中往下滑，点 <PlusSquare className="inline h-3.5 w-3.5 align-text-bottom" /> <strong>「添加到主屏幕」</strong>；若有开关请保持打开 <strong>「作为网页应用打开」</strong>，点右上角「添加」即可。
-                  </p>
-                </div>
-
-                {isIOS && (
-                  <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                    提示：添加到桌面后的独立 App 数据与 Safari 网页标签隔离，如之前在 Safari 里填过 Key，进入桌面图标后需重新粘贴一次 Key。
-                  </p>
-                )}
-              </div>
-            </section>
-
-            {/* Offline Cache & Force Update App Version */}
+          <div className="space-y-4">
             <section
               className="space-y-3 rounded-2xl p-4"
               style={{
@@ -1166,49 +863,95 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 border: '1px solid var(--border-subtle)',
               }}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs" style={{color: 'var(--text-secondary)'}}>
-                  已缓存 <strong className="tabular-nums">{cacheStats.count}</strong> 段离线音频
-                  {cacheStats.bytes > 0 && (
-                    <span className="tabular-nums">
-                      （{(cacheStats.bytes / (1024 * 1024)).toFixed(1)} MB）
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  disabled={cacheStats.count === 0 || clearingCache}
-                  onClick={() => void handleClearCache()}
-                  className="flex min-h-[36px] items-center gap-1 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap disabled:opacity-40"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>清空音频缓存</span>
-                </button>
+              <div className="flex items-center gap-2 text-xs font-semibold">
+                <Smartphone className="h-4 w-4" style={{color: 'var(--accent)'}} />
+                <span>iPhone 添加到主屏幕成为独立全屏 App</span>
               </div>
+              <ol
+                className="list-inside list-decimal space-y-1 text-xs leading-relaxed"
+                style={{color: 'var(--text-secondary)'}}
+              >
+                <li>请确保在苹果自带 <strong>Safari 浏览器</strong> 打开下方独立网址（不要在微信或 AI Studio 预览框内添加）。</li>
+                <li>点击 Safari 底部中间的 <strong>「分享」图标</strong>（方框向上箭头）。</li>
+                <li>向上滑找到 <strong>「添加到主屏幕」</strong> ➔ 点右上角添加，即可获得无地址栏原生级听书体验。</li>
+              </ol>
 
               <button
                 type="button"
-                disabled={refreshingApp}
-                onClick={() => void handleForceRefreshApp()}
-                className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl text-xs font-medium"
+                onClick={() => void handleCopyOfficialUrl()}
+                className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl text-xs font-semibold active:scale-[0.99]"
                 style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-strong)',
-                  color: 'var(--text-primary)',
+                  backgroundColor: 'var(--accent)',
+                  color: 'var(--accent-fg)',
                 }}
               >
-                {refreshingApp ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {copiedUrl ? (
+                  <>
+                    <Check className="h-4 w-4" />
+                    <span>已复制独立网址，快去 Safari 粘贴打开吧</span>
+                  </>
                 ) : (
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <>
+                    <Copy className="h-4 w-4" />
+                    <span>一键复制独立 App 网址</span>
+                  </>
                 )}
-                <span>刷新最新网页版本（清理旧版离线缓存，不删书架与 Key）</span>
               </button>
+            </section>
+
+            <section
+              className="space-y-3 rounded-2xl p-4"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div className="flex items-center justify-between text-xs">
+                <div>
+                  <div className="font-semibold">离线语音缓存（IndexedDB）</div>
+                  <div className="mt-0.5 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                    已缓存 {cacheStats.count} 段语音 · 约占 {formatBytes(cacheStats.bytes)}（自动上限 45MB）
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleClearAudioCache()}
+                  className="flex min-h-[36px] items-center gap-1 rounded-xl px-3 text-xs font-medium active:opacity-80"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-strong)',
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{cacheCleared ? '已清空' : '清空缓存'}</span>
+                </button>
+              </div>
+
+              <div
+                className="flex items-center justify-between border-t pt-3 text-xs"
+                style={{borderColor: 'var(--border-subtle)'}}
+              >
+                <div>
+                  <div className="font-semibold">强制获取最新版本</div>
+                  <div className="mt-0.5 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                    若桌面图标缓存了旧版界面，点此立即刷新
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleForceRefreshApp()}
+                  className="flex min-h-[36px] items-center gap-1 rounded-xl px-3 text-xs font-medium active:opacity-80"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-strong)',
+                  }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>刷新版本</span>
+                </button>
+              </div>
             </section>
           </div>
         )}

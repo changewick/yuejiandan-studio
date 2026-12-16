@@ -1,12 +1,12 @@
 import React, {useRef, useState} from 'react';
-import {ClipboardPaste, FileText, Play, Upload} from 'lucide-react';
+import {ClipboardPaste, FileText, Loader2, Play, Upload} from 'lucide-react';
 import type {BookDocument} from '../types/reader';
 import {hasScreenplayCues} from '../utils/scriptParser';
 import {
   detectDialect,
   estimateListeningMinutes,
   extractTitleFromText,
-  splitIntoParagraphs,
+  splitIntoParagraphsAsync,
 } from '../utils/textParser';
 import {BottomSheet} from './BottomSheet';
 
@@ -26,11 +26,25 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
   const [title, setTitle] = useState('');
   const [charCount, setCharCount] = useState(0);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [isParsing, setIsParsing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  // Uncontrolled textarea avoids React re-render & regex splitting lag when pasting 5,000+ chars on iPhone
+  // Uncontrolled textarea + rAF counter + async time-sliced splitting = zero lag on 50,000+ chars
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const countRafRef = useRef<number | null>(null);
+
+  const handleTextareaInput = () => {
+    if (countRafRef.current !== null) return;
+    countRafRef.current = window.requestAnimationFrame(() => {
+      countRafRef.current = null;
+      setCharCount(textareaRef.current?.value.length ?? 0);
+    });
+  };
 
   const resetForm = () => {
+    if (countRafRef.current !== null) {
+      window.cancelAnimationFrame(countRafRef.current);
+      countRafRef.current = null;
+    }
     setTitle('');
     setCharCount(0);
     setStatusNotice(null);
@@ -39,31 +53,43 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
     }
   };
 
-  const createBookFromRaw = (rawText: string, customTitle?: string): BookDocument | null => {
-    const segs = splitIntoParagraphs(rawText);
+  const createBookFromRawAsync = async (
+    rawText: string,
+    customTitle?: string,
+  ): Promise<{book: BookDocument; detectedScript: boolean} | null> => {
+    const segs = await splitIntoParagraphsAsync(rawText);
     if (segs.length === 0) return null;
-    const totalChars = segs.reduce((acc, p) => acc + p.length, 0);
+    let totalChars = 0;
+    for (let i = 0; i < segs.length; i++) {
+      totalChars += segs[i].length;
+    }
+    const detectedScript = hasScreenplayCues(rawText.slice(0, 6000));
 
     return {
-      id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      title: customTitle?.trim() || extractTitleFromText(rawText),
-      author: hasScreenplayCues(rawText) ? '导入剧本' : '我的文稿',
-      dialect: detectDialect(rawText),
-      paragraphs: segs,
-      charCount: totalChars,
-      lastParagraphIndex: 0,
-      bookmarks: [],
-      createdAt: Date.now(),
+      detectedScript,
+      book: {
+        id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: customTitle?.trim() || extractTitleFromText(rawText),
+        author: detectedScript ? '导入剧本' : '我的长文',
+        dialect: detectDialect(rawText),
+        paragraphs: segs,
+        paragraphCount: segs.length,
+        contentLoaded: true,
+        charCount: totalChars,
+        lastParagraphIndex: 0,
+        bookmarks: [],
+        createdAt: Date.now(),
+      },
     };
   };
 
-  // One-tap paste from clipboard and immediately start TTS playback
   const handleClipboardPasteAndPlay = async () => {
+    if (isParsing) return;
     onUnlockAudio();
     setStatusNotice(null);
 
     if (!navigator.clipboard?.readText) {
-      setStatusNotice('当前浏览器暂不支持自动读取剪贴板，请直接长按下方文本框粘贴后点击「导入并朗读」。');
+      setStatusNotice('当前浏览器不支持自动读剪贴板，请长按下方文本框粘贴后点「导入并朗读」。');
       textareaRef.current?.focus();
       return;
     }
@@ -71,26 +97,28 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
     try {
       const clipText = (await navigator.clipboard.readText()).trim();
       if (!clipText) {
-        setStatusNotice('剪贴板里暂时没有文字，请先复制文章或剧本后再试。');
+        setStatusNotice('剪贴板里暂时没有文字，请先复制文章或小说章节后再试。');
         return;
       }
 
-      const newBook = createBookFromRaw(clipText, title);
-      if (!newBook) {
-        setStatusNotice('剪贴板内容为空白，无法生成朗读段落。');
+      setIsParsing(true);
+      const result = await createBookFromRawAsync(clipText, title);
+      if (!result) {
+        setStatusNotice('剪贴板内容为空白，无法生成段落。');
         return;
       }
 
-      const detectedScript = hasScreenplayCues(clipText);
-      onImport(newBook, {
+      onImport(result.book, {
         autoPlay: true,
-        enableScriptMode: detectedScript ? true : undefined,
+        enableScriptMode: result.detectedScript ? true : undefined,
       });
       resetForm();
       onClose();
     } catch {
-      setStatusNotice('iOS 提示未授予剪贴板权限，请轻点下方文本框直接粘贴，然后点「导入并朗读」。');
+      setStatusNotice('iOS 提示未授予剪贴板权限，请轻点下方文本框直接粘贴，再点「导入并朗读」。');
       textareaRef.current?.focus();
+    } finally {
+      setIsParsing(false);
     }
   };
 
@@ -107,7 +135,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
         try {
           decoded = new TextDecoder('gbk').decode(buffer);
         } catch {
-          // keep UTF-8 decode
+          // keep UTF-8
         }
       }
 
@@ -116,7 +144,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
       if (textareaRef.current) {
         textareaRef.current.value = decoded;
       }
-      setCharCount(decoded.trim().length);
+      setCharCount(decoded.length);
     } catch {
       setStatusNotice('文件读取失败，请确认文件为 TXT 或 Markdown 文本格式。');
     } finally {
@@ -124,26 +152,36 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
     }
   };
 
-  const submitBook = (autoPlay: boolean) => {
+  const submitBook = async (autoPlay: boolean) => {
+    if (isParsing) return;
     if (autoPlay) onUnlockAudio();
     const rawText = textareaRef.current?.value ?? '';
-    const newBook = createBookFromRaw(rawText, title);
-    if (!newBook) {
-      setStatusNotice('请先粘贴或导入要朗读的文字内容。');
+    if (!rawText.trim()) {
+      setStatusNotice('请先粘贴或选择要朗读的文字内容。');
       return;
     }
-    const detectedScript = hasScreenplayCues(rawText);
-    onImport(newBook, {
-      autoPlay,
-      enableScriptMode: detectedScript ? true : undefined,
-    });
-    resetForm();
-    onClose();
+
+    setIsParsing(true);
+    try {
+      const result = await createBookFromRawAsync(rawText, title);
+      if (!result) {
+        setStatusNotice('文本内容为空白，请检查后重试。');
+        return;
+      }
+      onImport(result.book, {
+        autoPlay,
+        enableScriptMode: result.detectedScript ? true : undefined,
+      });
+      resetForm();
+      onClose();
+    } finally {
+      setIsParsing(false);
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    submitBook(true);
+    void submitBook(true);
   };
 
   const estMinutes = charCount > 0 ? estimateListeningMinutes(charCount) : 0;
@@ -152,25 +190,28 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
     <BottomSheet
       open={open}
       onClose={onClose}
-      title="快速导入长文或剧本"
-      subtitle="支持 5,000～50,000 字零卡顿导入，自动切分短句加速出声"
+      title="极速导入长文或小说"
+      subtitle="支持 5,000～100,000 字异步秒导 · 正文自动存入 IndexedDB 不卡手机"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
-        {/* Highlighted 1-tap Clipboard Paste & Play CTA */}
         <button
           type="button"
+          disabled={isParsing}
           onClick={() => void handleClipboardPasteAndPlay()}
-          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl px-4 text-sm font-semibold shadow-sm active:scale-[0.98]"
+          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl px-4 text-sm font-semibold shadow-sm active:scale-[0.98] disabled:opacity-55"
           style={{
             backgroundColor: 'var(--accent)',
             color: 'var(--accent-fg)',
           }}
         >
-          <ClipboardPaste className="h-4 w-4 shrink-0" />
-          <span>一键粘贴剪贴板并立刻朗读</span>
+          {isParsing ? (
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+          ) : (
+            <ClipboardPaste className="h-4 w-4 shrink-0" />
+          )}
+          <span>{isParsing ? '正在切分万字长文…' : '一键粘贴剪贴板并立刻朗读'}</span>
         </button>
 
-        {/* Local TXT/MD file upload trigger */}
         <div>
           <input
             ref={fileInputRef}
@@ -190,7 +231,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
             }}
           >
             <Upload className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-            <span>从文件导入 TXT / Markdown</span>
+            <span>从手机文件导入整本 TXT / Markdown</span>
           </button>
         </div>
 
@@ -207,7 +248,6 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
           </p>
         )}
 
-        {/* Optional single-line Title */}
         <div>
           <label
             htmlFor="import-book-title"
@@ -221,7 +261,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
             type="text"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="例如：小说第一章 / 睡前散文"
+            placeholder="例如：长篇小说第一章"
             className="w-full rounded-xl px-3.5 py-2.5 text-sm outline-none"
             style={{
               backgroundColor: 'var(--bg-surface)',
@@ -231,7 +271,6 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
           />
         </div>
 
-        {/* Uncontrolled Text Body for zero-lag 5,000+ char paste on mobile Safari */}
         <div>
           <div className="mb-1 flex items-center justify-between">
             <label
@@ -239,7 +278,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
               className="text-xs font-medium"
               style={{color: 'var(--text-secondary)'}}
             >
-              或直接长按下方粘贴（支持 5000+ 字秒导）
+              或长按下方直接粘贴正文
             </label>
             <span className="tabular-nums text-xs" style={{color: 'var(--text-muted)'}}>
               {charCount.toLocaleString()} 字{estMinutes > 0 ? ` · 约 ${estMinutes} 分钟` : ''}
@@ -250,8 +289,8 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
             ref={textareaRef}
             rows={7}
             defaultValue=""
-            onInput={(e) => setCharCount(e.currentTarget.value.trim().length)}
-            placeholder="在这里直接粘贴小说、长文或带（轻叹）（停顿）情绪提示的剧本…"
+            onInput={handleTextareaInput}
+            placeholder="粘贴几千到几万字的小说、文章或带（轻叹）（停顿）的剧本…"
             className="w-full resize-none rounded-2xl p-3.5 text-sm leading-relaxed outline-none"
             style={{
               backgroundColor: 'var(--bg-surface)',
@@ -261,12 +300,11 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
           />
         </div>
 
-        {/* Submit buttons */}
         <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
-            disabled={charCount === 0}
-            onClick={() => submitBook(false)}
+            disabled={isParsing || charCount === 0}
+            onClick={() => void submitBook(false)}
             className="flex min-h-[46px] items-center justify-center gap-1.5 rounded-xl text-xs font-medium disabled:opacity-45 sm:text-sm"
             style={{
               backgroundColor: 'var(--bg-surface)',
@@ -275,20 +313,24 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
             }}
           >
             <FileText className="h-4 w-4" />
-            <span>加入书架</span>
+            <span>{isParsing ? '分段中…' : '加入书架'}</span>
           </button>
 
           <button
             type="submit"
-            disabled={charCount === 0}
+            disabled={isParsing || charCount === 0}
             className="flex min-h-[46px] items-center justify-center gap-1.5 rounded-xl text-xs font-semibold active:scale-[0.98] disabled:opacity-45 sm:text-sm"
             style={{
               backgroundColor: 'var(--accent)',
               color: 'var(--accent-fg)',
             }}
           >
-            <Play className="h-4 w-4" />
-            <span>导入并朗读</span>
+            {isParsing ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Play className="h-4 w-4" />
+            )}
+            <span>{isParsing ? '分段中…' : '导入并朗读'}</span>
           </button>
         </div>
       </form>
