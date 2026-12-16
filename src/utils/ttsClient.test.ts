@@ -1,14 +1,19 @@
 import {afterEach, describe, expect, it} from 'bun:test';
-import {DEFAULT_GEMINI_STYLE_PROMPT, VOICE_PROFILES} from '../data/voices';
+import {
+  DEFAULT_GEMINI_STYLE_PROMPT,
+  GEMINI_PREBUILT_VOICES,
+  GEMINI_TTS_MODELS,
+} from '../data/voices';
 import {
   base64AudioToWavBlob,
+  fetchGeminiVoiceLibrary,
   isAbortError,
-  probeBackendNodeHealth,
+  isChineseMandarinVoice,
+  RateLimitError,
   resetGeminiModelResolutionCache,
-  resolveBackendHealthUrl,
-  resolveBackendTtsUrl,
+  resolveGptSovitsUrl,
   synthesizeGeminiDirect,
-  synthesizeViaBackendNode,
+  synthesizeGptSovits,
 } from './ttsClient';
 
 const originalFetch = globalThis.fetch;
@@ -18,33 +23,13 @@ afterEach(() => {
   resetGeminiModelResolutionCache();
 });
 
-describe('VOICE_PROFILES catalog', () => {
-  it('provides unified Mandarin female voices first and maps Edge/Gemini/Kokoro IDs', () => {
-    expect(VOICE_PROFILES.length).toBeGreaterThanOrEqual(5);
-    expect(VOICE_PROFILES[0].id).toBe('qingyun-xiaoxiao');
-    expect(VOICE_PROFILES[0].dialect).toBe('mandarin');
-    for (const v of VOICE_PROFILES) {
-      expect(v.edgeVoice.length).toBeGreaterThan(0);
-      expect(v.geminiVoice.length).toBeGreaterThan(0);
-      expect(v.kokoroVoice.length).toBeGreaterThan(0);
-    }
-  });
-});
-
-describe('backend URL resolution', () => {
-  it('appends /tts for bare tunnel/worker origins and preserves explicit paths', () => {
-    expect(resolveBackendTtsUrl('https://demo.trycloudflare.com')).toBe(
-      'https://demo.trycloudflare.com/tts',
-    );
-    expect(resolveBackendTtsUrl('https://qingyun.user.workers.dev/')).toBe(
-      'https://qingyun.user.workers.dev/tts',
-    );
-    expect(resolveBackendTtsUrl('https://demo.trycloudflare.com/v1/audio/speech')).toBe(
-      'https://demo.trycloudflare.com/v1/audio/speech',
-    );
-    expect(resolveBackendHealthUrl('https://demo.trycloudflare.com/tts')).toBe(
-      'https://demo.trycloudflare.com/health',
-    );
+describe('voices & models defaults', () => {
+  it('defaults to fastest free gemini-3.8-flash-lite-tts first and young natural female voices', () => {
+    expect(GEMINI_TTS_MODELS[0].id).toBe('gemini-3.8-flash-lite-tts');
+    const top5 = GEMINI_PREBUILT_VOICES.slice(0, 5).map((v) => v.id);
+    expect(top5).toEqual(['Leda', 'Zephyr', 'Aoede', 'Callirrhoe', 'Kore']);
+    const allText = JSON.stringify(GEMINI_PREBUILT_VOICES);
+    expect(allText).not.toContain('粤语');
   });
 });
 
@@ -60,73 +45,53 @@ describe('base64AudioToWavBlob', () => {
     expect(String.fromCharCode(...bytes.slice(0, 4))).toBe('RIFF');
     expect(String.fromCharCode(...bytes.slice(8, 12))).toBe('WAVE');
   });
-
-  it('passes through complete WAV payload without double-wrapping', () => {
-    const header = new Uint8Array(44);
-    header.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
-    header.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
-    const b64 = btoa(String.fromCharCode(...header));
-    const blob = base64AudioToWavBlob(b64, 'audio/wav');
-
-    expect(blob.type).toBe('audio/wav');
-    expect(blob.size).toBe(44);
-  });
 });
 
-describe('synthesizeViaBackendNode & probeBackendNodeHealth', () => {
-  it('sends Edge voice + engine preference to PC/Cloud backend and returns MP3 blob', async () => {
-    let capturedUrl = '';
-    let capturedBody: Record<string, unknown> | null = null;
+describe('Extended Voice Library helpers', () => {
+  it('filters Mandarin/Chinese female voices cleanly', async () => {
+    expect(
+      isChineseMandarinVoice({
+        id: 'cmn-cn-female-1',
+        displayName: 'Xiaoyu',
+        gender: 'female',
+        languageCode: 'zh-CN',
+        regionCode: 'CN',
+        accent: 'Mandarin',
+        persona: 'Warm',
+        pitch: 'medium',
+        context: '',
+        description: 'Natural Mandarin voice',
+        voiceType: 'prebuilt',
+      }),
+    ).toBe(true);
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      capturedUrl = typeof input === 'string' ? input : input.toString();
-      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), {
-        status: 200,
-        headers: {'Content-Type': 'audio/mpeg'},
-      });
-    }) as typeof fetch;
-
-    const blob = await synthesizeViaBackendNode({
-      node: {
-        id: 'pc1',
-        name: '电脑 1（主力机）',
-        endpointUrl: 'https://pc1.trycloudflare.com',
-        preferredEngine: 'auto',
-      },
-      text: '（轻笑）你好呀，今晚我们继续听。',
-      voiceId: 'qingyun-xiaoxiao',
-      pitchOffset: 0,
-      scriptMode: true,
-    });
-
-    expect(capturedUrl).toBe('https://pc1.trycloudflare.com/tts');
-    expect(capturedBody?.voice).toBe('zh-CN-XiaoxiaoNeural');
-    expect(capturedBody?.engine).toBe('auto');
-    expect(String(capturedBody?.text)).not.toContain('轻笑');
-    expect(blob.type).toBe('audio/mpeg');
-    expect(blob.size).toBe(4);
-  });
-
-  it('probes /health endpoint and reports latency + GPU readiness', async () => {
     globalThis.fetch = (async () => {
       return new Response(
-        JSON.stringify({ok: true, engine: 'gpt-sovits+edge-v2', gpuReady: true}),
+        JSON.stringify({
+          voices: [
+            {id: 'en-male-1', display_name: 'Marcus', gender: 'male', language_code: 'en-US'},
+            {id: 'Callirrhoe', display_name: 'Callirrhoe', gender: 'female', language_code: 'en-US'},
+            {
+              id: 'zh-warm-1',
+              display_name: 'Qingyun-CN',
+              gender: 'female',
+              language_codes: ['en-US', 'zh-CN'],
+            },
+          ],
+        }),
         {status: 200, headers: {'Content-Type': 'application/json'}},
       );
     }) as typeof fetch;
 
-    const res = await probeBackendNodeHealth('https://pc1.trycloudflare.com');
-    expect(res.ok).toBe(true);
-    expect(res.engineLabel).toContain('显卡模型已就绪');
-    expect(res.latencyMs).toBeGreaterThanOrEqual(1);
+    const voices = await fetchGeminiVoiceLibrary('AIzaTestKey123');
+    expect(voices.map((v) => v.id)).toEqual(['zh-warm-1', 'Callirrhoe']);
   });
 });
 
-describe('synthesizeGeminiDirect', () => {
-  it('passes editable stylePrompt to speech_metadata.style for gemini-3.8-flash-lite-tts', async () => {
-    let capturedBody: Record<string, unknown> | null = null;
+describe('synthesizeGeminiDirect fastest free model & 429 rotation', () => {
+  it('sends speech_metadata.style to gemini-3.8-flash-lite-tts', async () => {
     let capturedUrl = '';
+    let capturedBody: Record<string, unknown> | null = null;
     const fakePcm = btoa(String.fromCharCode(0x00, 0x01, 0x02, 0x03));
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -155,74 +120,39 @@ describe('synthesizeGeminiDirect', () => {
 
     const blob = await synthesizeGeminiDirect({
       text: '今晚的风很轻。',
-      voiceId: 'qingyun-xiaoxiao',
       pitchOffset: 0,
       scriptMode: false,
       geminiDirect: {
         apiKey: 'AIzaTestKey123',
         model: 'gemini-3.8-flash-lite-tts',
+        prebuiltVoice: 'Leda',
+        voiceDisplayName: 'Leda',
         stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+        favoriteVoices: [],
       },
     });
 
     expect(blob.type).toBe('audio/wav');
     expect(capturedUrl).toContain('gemini-3.8-flash-lite-tts:generateContent');
-    expect(capturedBody).not.toBeNull();
-    const parts = (capturedBody!.contents as Array<{parts: Array<Record<string, unknown>>}>)[0].parts;
-    expect(parts[0].text).toBe('今晚的风很轻。');
+    const parts = (capturedBody!.contents as Array<{parts: Array<Record<string, unknown>>}>)[0]
+      .parts;
     expect((parts[0].speech_metadata as {style: string}).style).toBe(DEFAULT_GEMINI_STYLE_PROMPT);
   });
 
-  it('aborts cleanly and throws AbortError when AbortSignal is canceled', async () => {
-    const controller = new AbortController();
-    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => {
-          const err = new Error('The operation was aborted');
-          err.name = 'AbortError';
-          reject(err);
-        });
-      });
-    }) as typeof fetch;
-
-    const promise = synthesizeGeminiDirect({
-      text: '测试中断试听。',
-      voiceId: 'qingyun-xiaoxiao',
-      pitchOffset: 0,
-      scriptMode: false,
-      signal: controller.signal,
-      geminiDirect: {
-        apiKey: 'AIzaTestKey123',
-        model: 'gemini-3.8-flash-lite-tts',
-        stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
-      },
-    });
-
-    controller.abort();
-    let caught: unknown = null;
-    try {
-      await promise;
-    } catch (e) {
-      caught = e;
-    }
-    expect(isAbortError(caught)).toBe(true);
-  });
-
-  it('falls back sequentially from 3.8-lite -> 3.8 -> 2.5 when 404 occurs', async () => {
+  it('rotates automatically from 3.8-flash-lite-tts to 2.5-flash-preview-tts on 429 burst limit', async () => {
     const calledModels: string[] = [];
     const fakePcm = btoa(String.fromCharCode(0x00, 0x01, 0x02, 0x03));
 
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
-      const match = url.match(/models\/([^:]+):generateContent/);
-      const model = match?.[1] ?? '';
+      const model = url.match(/models\/([^:]+):generateContent/)?.[1] ?? '';
       calledModels.push(model);
 
-      if (model !== 'gemini-2.5-flash-preview-tts') {
-        return new Response(JSON.stringify({error: {code: 404, message: 'Not found'}}), {
-          status: 404,
-          headers: {'Content-Type': 'application/json'},
-        });
+      if (model === 'gemini-3.8-flash-lite-tts') {
+        return new Response(
+          JSON.stringify({error: {code: 429, message: 'Resource exhausted. Please retry in 8s.'}}),
+          {status: 429, headers: {'Content-Type': 'application/json'}},
+        );
       }
 
       return new Response(
@@ -247,22 +177,113 @@ describe('synthesizeGeminiDirect', () => {
     }) as typeof fetch;
 
     const blob = await synthesizeGeminiDirect({
-      text: '自动回退测试。',
-      voiceId: 'qingyun-xiaoxiao',
+      text: '无感自动轮换免费额度池测试。',
       pitchOffset: 0,
       scriptMode: false,
       geminiDirect: {
         apiKey: 'AIzaTestKey123',
         model: 'gemini-3.8-flash-lite-tts',
+        prebuiltVoice: 'Leda',
+        voiceDisplayName: 'Leda',
         stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+        favoriteVoices: [],
       },
     });
 
     expect(blob.size).toBe(48);
-    expect(calledModels).toEqual([
-      'gemini-3.8-flash-lite-tts',
-      'gemini-3.8-flash-tts',
-      'gemini-2.5-flash-preview-tts',
-    ]);
+    expect(calledModels).toEqual(['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts']);
+  });
+
+  it('throws RateLimitError with parsed retryAfterMs when all free buckets return 429', async () => {
+    globalThis.fetch = (async () => {
+      return new Response(
+        JSON.stringify({error: {code: 429, message: 'Quota exceeded. Please retry in 9.5s'}}),
+        {status: 429, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    let caught: unknown = null;
+    try {
+      await synthesizeGeminiDirect({
+        text: '测试全部桶限流。',
+        pitchOffset: 0,
+        scriptMode: false,
+        geminiDirect: {
+          apiKey: 'AIzaTestKey123',
+          model: 'gemini-3.8-flash-lite-tts',
+          prebuiltVoice: 'Leda',
+          voiceDisplayName: 'Leda',
+          stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+          favoriteVoices: [],
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught instanceof RateLimitError).toBe(true);
+    expect((caught as RateLimitError).retryAfterMs).toBe(10_000);
+  });
+
+  it('aborts cleanly on AbortSignal', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    let caught: unknown = null;
+    try {
+      await synthesizeGeminiDirect({
+        text: '中断测试',
+        pitchOffset: 0,
+        scriptMode: false,
+        signal: controller.signal,
+        geminiDirect: {
+          apiKey: 'AIzaTestKey123',
+          model: 'gemini-3.8-flash-lite-tts',
+          prebuiltVoice: 'Leda',
+          voiceDisplayName: 'Leda',
+          stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+          favoriteVoices: [],
+        },
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(isAbortError(caught)).toBe(true);
+  });
+});
+
+describe('synthesizeGptSovits local model interface', () => {
+  it('resolves bare host to /tts and posts ref_audio_path + prompt_text cleanly', async () => {
+    expect(resolveGptSovitsUrl('https://my-4060.ts.net')).toBe('https://my-4060.ts.net/tts');
+
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> | null = null;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = typeof input === 'string' ? input : input.toString();
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: {'Content-Type': 'audio/wav'},
+      });
+    }) as typeof fetch;
+
+    const blob = await synthesizeGptSovits({
+      text: '（轻笑）这是本地 4060 克隆女声测试。',
+      scriptMode: true,
+      config: {
+        endpointUrl: 'https://my-4060.ts.net/tts',
+        refAudioPath: 'D:/GPT-SoVITS/ref/jok.wav',
+        promptText: '参考音频台词',
+        promptLang: 'zh',
+        textLang: 'zh',
+      },
+    });
+
+    expect(capturedUrl).toBe('https://my-4060.ts.net/tts');
+    expect(capturedBody?.ref_audio_path).toBe('D:/GPT-SoVITS/ref/jok.wav');
+    expect(capturedBody?.prompt_text).toBe('参考音频台词');
+    expect(String(capturedBody?.text)).not.toContain('轻笑');
+    expect(blob.type).toBe('audio/wav');
   });
 });

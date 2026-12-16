@@ -1,14 +1,15 @@
 import {SAMPLE_BOOKS} from '../data/sampleBooks';
 import {
   DEFAULT_GEMINI_STYLE_PROMPT,
+  GEMINI_PREBUILT_VOICES,
   GEMINI_TTS_MODELS,
-  VOICE_PROFILES,
 } from '../data/voices';
 import type {
-  ActiveRouteMode,
-  BackendSlotId,
   BookDocument,
+  ExtendedVoiceItem,
+  GptSovitsLang,
   ReaderSettings,
+  TtsEngineMode,
 } from '../types/reader';
 import {
   deleteBookParagraphs,
@@ -23,14 +24,16 @@ const LEGACY_BOOKS_KEY = 'qingyun_books_v1';
 const BOOKS_META_KEY = 'qingyun_books_meta_v2';
 const PROGRESS_KEY = 'qingyun_progress_v1';
 const ACTIVE_BOOK_KEY = 'qingyun_active_book_v1';
-const SETTINGS_KEY = 'qingyun_settings_v6';
+const SETTINGS_KEY = 'qingyun_settings_v7';
 const LEGACY_SETTINGS_KEYS = [
+  'qingyun_settings_v6',
   'qingyun_settings_v5',
   'qingyun_settings_v4',
   'qingyun_settings_v3',
   'qingyun_settings_v2',
 ];
 const API_KEY_STORAGE_KEY = 'qingyun_gemini_api_key';
+const EXTENDED_VOICES_KEY = 'qingyun_extended_voices_v1';
 const REMOVED_BUILTIN_IDS = new Set(['builtin-victoria-harbour', 'builtin-tongsui-night']);
 
 interface StoredBookMeta {
@@ -63,36 +66,24 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   lineHeight: 1.9,
   autoScroll: true,
   autoWarmup: true,
-  voiceId: 'qingyun-xiaoxiao',
+  ttsMode: 'gemini',
   playbackRate: 1.0,
   pitchOffset: 0,
   scriptMode: true,
-  activeRoute: 'auto',
-  autoFailover: true,
-  backends: {
-    pc1: {
-      id: 'pc1',
-      name: '电脑 1（主力机）',
-      endpointUrl: '',
-      preferredEngine: 'auto',
-    },
-    pc2: {
-      id: 'pc2',
-      name: '电脑 2（备用机）',
-      endpointUrl: '',
-      preferredEngine: 'auto',
-    },
-    cloud: {
-      id: 'cloud',
-      name: '24h 免费云端后端',
-      endpointUrl: '',
-      preferredEngine: 'edge',
-    },
-  },
   geminiDirect: {
     apiKey: '',
     model: 'gemini-3.8-flash-lite-tts',
+    prebuiltVoice: GEMINI_PREBUILT_VOICES[0].id, // 'Leda'
+    voiceDisplayName: GEMINI_PREBUILT_VOICES[0].label,
     stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+    favoriteVoices: ['Leda', 'Zephyr'],
+  },
+  customLocalTts: {
+    endpointUrl: '',
+    refAudioPath: '',
+    promptText: '',
+    promptLang: 'zh',
+    textLang: 'zh',
   },
 };
 
@@ -327,24 +318,25 @@ export function saveActiveBookId(id: string): void {
   }
 }
 
-function normalizeEndpointUrl(url?: string): string {
-  return (url ?? '').trim().replace(/\/+$/, '');
-}
-
 export function loadSettings(): ReaderSettings {
   try {
     let raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) {
-      for (const legacyKey of LEGACY_SETTINGS_KEYS) {
-        const candidate = localStorage.getItem(legacyKey);
-        if (candidate) {
-          raw = candidate;
-          break;
+    const standaloneKey = (localStorage.getItem(API_KEY_STORAGE_KEY) ?? '').trim();
+
+    // Gather legacy fields across older versions so existing API key & GPT-SoVITS config never get lost
+    const legacySnapshots: Array<Record<string, unknown>> = [];
+    for (const key of LEGACY_SETTINGS_KEYS) {
+      const item = localStorage.getItem(key);
+      if (item) {
+        if (!raw) raw = item;
+        try {
+          legacySnapshots.push(JSON.parse(item) as Record<string, unknown>);
+        } catch {
+          // ignore
         }
       }
     }
 
-    const standaloneKey = localStorage.getItem(API_KEY_STORAGE_KEY) ?? '';
     if (!raw) {
       return {
         ...DEFAULT_SETTINGS,
@@ -358,30 +350,68 @@ export function loadSettings(): ReaderSettings {
     const parsed = JSON.parse(raw) as Partial<ReaderSettings> & {
       geminiApiKey?: string;
       geminiModel?: string;
-      customLocalTts?: {endpointUrl?: string};
+      backends?: {pc1?: {endpointUrl?: string}};
     };
 
-    const validVoice = VOICE_PROFILES.some((v) => v.id === parsed.voiceId)
-      ? parsed.voiceId!
-      : DEFAULT_SETTINGS.voiceId;
+    // Recover API key from current or any older snapshot
+    let recoveredApiKey =
+      parsed.geminiDirect?.apiKey?.trim() ||
+      parsed.geminiApiKey?.trim() ||
+      standaloneKey;
 
-    const validRoutes: ActiveRouteMode[] = ['auto', 'pc1', 'pc2', 'cloud', 'gemini'];
-    const resolvedRoute: ActiveRouteMode = validRoutes.includes(parsed.activeRoute as ActiveRouteMode)
-      ? (parsed.activeRoute as ActiveRouteMode)
-      : DEFAULT_SETTINGS.activeRoute;
+    if (!recoveredApiKey) {
+      for (const snap of legacySnapshots) {
+        const gd = snap.geminiDirect as {apiKey?: string} | undefined;
+        const k = gd?.apiKey?.trim() || (snap.geminiApiKey as string | undefined)?.trim();
+        if (k) {
+          recoveredApiKey = k;
+          break;
+        }
+      }
+    }
 
-    const legacyApiKey =
-      parsed.geminiDirect?.apiKey || parsed.geminiApiKey || standaloneKey || '';
+    // Recover GPT-SoVITS config from current or older v5 snapshot
+    let recoveredLocal = parsed.customLocalTts;
+    if (!recoveredLocal?.endpointUrl) {
+      for (const snap of legacySnapshots) {
+        const cl = snap.customLocalTts as ReaderSettings['customLocalTts'] | undefined;
+        if (cl?.endpointUrl) {
+          recoveredLocal = cl;
+          break;
+        }
+      }
+    }
 
+    const fallbackPcUrl = parsed.backends?.pc1?.endpointUrl?.trim() ?? '';
+    const resolvedEndpointUrl = (recoveredLocal?.endpointUrl ?? fallbackPcUrl).trim();
+
+    const validMode: TtsEngineMode =
+      parsed.ttsMode === 'gptsovits' ? 'gptsovits' : 'gemini';
+
+    // Default upgrade to fastest free model (gemini-3.8-flash-lite-tts) unless user explicitly chose another valid model
     const rawModel = parsed.geminiDirect?.model || parsed.geminiModel;
     const validModel = GEMINI_TTS_MODELS.some((m) => m.id === rawModel)
       ? (rawModel as ReaderSettings['geminiDirect']['model'])
-      : DEFAULT_SETTINGS.geminiDirect.model;
+      : 'gemini-3.8-flash-lite-tts';
 
-    const legacyLocalEndpoint = normalizeEndpointUrl(parsed.customLocalTts?.endpointUrl);
-    const savedPc1Url = normalizeEndpointUrl(parsed.backends?.pc1?.endpointUrl) || legacyLocalEndpoint;
-    const savedPc2Url = normalizeEndpointUrl(parsed.backends?.pc2?.endpointUrl);
-    const savedCloudUrl = normalizeEndpointUrl(parsed.backends?.cloud?.endpointUrl);
+    const savedVoiceId = parsed.geminiDirect?.prebuiltVoice?.trim() || 'Leda';
+    const builtInMatch = GEMINI_PREBUILT_VOICES.find((v) => v.id === savedVoiceId);
+    const savedDisplayName =
+      parsed.geminiDirect?.voiceDisplayName?.trim() ||
+      builtInMatch?.label ||
+      savedVoiceId;
+
+    const favs = Array.isArray(parsed.geminiDirect?.favoriteVoices)
+      ? parsed.geminiDirect!.favoriteVoices.filter((x) => typeof x === 'string' && x.trim().length > 0)
+      : DEFAULT_SETTINGS.geminiDirect.favoriteVoices;
+
+    const validLangs: GptSovitsLang[] = ['zh', 'yue', 'en', 'auto'];
+    const promptLang: GptSovitsLang = validLangs.includes(recoveredLocal?.promptLang as GptSovitsLang)
+      ? (recoveredLocal!.promptLang as GptSovitsLang)
+      : 'zh';
+    const textLang: GptSovitsLang = validLangs.includes(recoveredLocal?.textLang as GptSovitsLang)
+      ? (recoveredLocal!.textLang as GptSovitsLang)
+      : 'zh';
 
     return {
       ...DEFAULT_SETTINGS,
@@ -391,37 +421,25 @@ export function loadSettings(): ReaderSettings {
       lineHeight: typeof parsed.lineHeight === 'number' ? parsed.lineHeight : DEFAULT_SETTINGS.lineHeight,
       autoScroll: parsed.autoScroll !== undefined ? Boolean(parsed.autoScroll) : true,
       autoWarmup: parsed.autoWarmup !== undefined ? Boolean(parsed.autoWarmup) : true,
-      voiceId: validVoice,
+      ttsMode: validMode,
       playbackRate: typeof parsed.playbackRate === 'number' ? parsed.playbackRate : 1.0,
       pitchOffset: typeof parsed.pitchOffset === 'number' ? parsed.pitchOffset : 0,
       scriptMode: parsed.scriptMode !== undefined ? Boolean(parsed.scriptMode) : true,
-      activeRoute: resolvedRoute,
-      autoFailover: parsed.autoFailover !== undefined ? Boolean(parsed.autoFailover) : true,
-      backends: {
-        pc1: {
-          ...DEFAULT_SETTINGS.backends.pc1,
-          ...(parsed.backends?.pc1 ?? {}),
-          id: 'pc1',
-          endpointUrl: savedPc1Url,
-        },
-        pc2: {
-          ...DEFAULT_SETTINGS.backends.pc2,
-          ...(parsed.backends?.pc2 ?? {}),
-          id: 'pc2',
-          endpointUrl: savedPc2Url,
-        },
-        cloud: {
-          ...DEFAULT_SETTINGS.backends.cloud,
-          ...(parsed.backends?.cloud ?? {}),
-          id: 'cloud',
-          endpointUrl: savedCloudUrl,
-        },
-      },
       geminiDirect: {
-        apiKey: legacyApiKey.trim(),
+        apiKey: recoveredApiKey || '',
         model: validModel,
+        prebuiltVoice: savedVoiceId,
+        voiceDisplayName: savedDisplayName,
         stylePrompt:
           parsed.geminiDirect?.stylePrompt?.trim() || DEFAULT_GEMINI_STYLE_PROMPT,
+        favoriteVoices: favs,
+      },
+      customLocalTts: {
+        endpointUrl: resolvedEndpointUrl,
+        refAudioPath: (recoveredLocal?.refAudioPath ?? '').trim(),
+        promptText: (recoveredLocal?.promptText ?? '').trim(),
+        promptLang,
+        textLang,
       },
     };
   } catch {
@@ -432,66 +450,29 @@ export function loadSettings(): ReaderSettings {
 export function saveSettings(settings: ReaderSettings): void {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-    localStorage.setItem(API_KEY_STORAGE_KEY, settings.geminiDirect.apiKey ?? '');
+    if (settings.geminiDirect.apiKey) {
+      localStorage.setItem(API_KEY_STORAGE_KEY, settings.geminiDirect.apiKey);
+    }
   } catch {
     // ignore
   }
 }
 
-/**
- * Checks if the user scanned a QR code generated by the Windows 1-click PC launcher
- * or Cloudflare Worker (`?bindSlot=pc1|pc2|cloud&url=https://...&name=...`).
- * Automatically binds the node in localStorage without typing a single character on iPhone!
- */
-export function consumeUrlNodeBinding(
-  currentSettings: ReaderSettings,
-): {nextSettings: ReaderSettings; boundMessage: string} | null {
-  if (typeof window === 'undefined') return null;
+export function loadExtendedVoices(): ExtendedVoiceItem[] {
   try {
-    const params = new URLSearchParams(window.location.search);
-    const slotParam = params.get('bindSlot') as BackendSlotId | null;
-    const rawUrl = params.get('url')?.trim();
-    const customName = params.get('name')?.trim();
-
-    if (!slotParam || !['pc1', 'pc2', 'cloud'].includes(slotParam) || !rawUrl) {
-      return null;
-    }
-
-    const cleanEndpoint = normalizeEndpointUrl(rawUrl);
-    if (!/^https?:\/\//i.test(cleanEndpoint)) {
-      return null;
-    }
-
-    const prevSlot = currentSettings.backends[slotParam];
-    const resolvedName = customName || prevSlot.name;
-
-    const nextSettings: ReaderSettings = {
-      ...currentSettings,
-      activeRoute: slotParam,
-      backends: {
-        ...currentSettings.backends,
-        [slotParam]: {
-          ...prevSlot,
-          name: resolvedName,
-          endpointUrl: cleanEndpoint,
-        },
-      },
-    };
-
-    // Clean query params from address bar so refreshing doesn't re-trigger toast
-    params.delete('bindSlot');
-    params.delete('url');
-    params.delete('name');
-    const nextQuery = params.toString();
-    const cleanBrowserUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
-    window.history.replaceState({}, '', cleanBrowserUrl);
-
-    saveSettings(nextSettings);
-    return {
-      nextSettings,
-      boundMessage: `已扫码绑定「${resolvedName}」，现在可直接畅读万字长文！`,
-    };
+    const raw = localStorage.getItem(EXTENDED_VOICES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ExtendedVoiceItem[];
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
-    return null;
+    return [];
+  }
+}
+
+export function saveExtendedVoices(voices: ExtendedVoiceItem[]): void {
+  try {
+    localStorage.setItem(EXTENDED_VOICES_KEY, JSON.stringify(voices));
+  } catch {
+    // ignore
   }
 }

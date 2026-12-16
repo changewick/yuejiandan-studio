@@ -2,7 +2,7 @@ import type {Dialect} from '../types/reader';
 import {recordImportParse} from './perfMonitor';
 
 const CANTONESE_MARKERS = /[嘅喺咗佢係唔冇啲咁嗰嚟睇講攞畀咪啩咩啫㗎呢啲佢哋]/g;
-const MAX_PARAGRAPH_LEN = 180;
+const MAX_PARAGRAPH_LEN = 220;
 const ASYNC_PARSE_THRESHOLD = 8_000;
 const CHUNK_BUDGET_MS = 10;
 

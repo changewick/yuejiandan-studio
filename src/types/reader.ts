@@ -4,34 +4,36 @@ export type EyeCareThemeId = 'paper' | 'parchment' | 'sage' | 'night';
 
 export type ReaderFontId = 'song' | 'kai' | 'hei' | 'ming';
 
+export type TtsEngineMode = 'gemini' | 'gptsovits';
+
 export type GeminiTtsModel =
   | 'gemini-3.8-flash-lite-tts'
-  | 'gemini-3.8-flash-tts'
-  | 'gemini-2.5-flash-preview-tts';
+  | 'gemini-2.5-flash-preview-tts'
+  | 'gemini-3.8-flash-tts';
 
-/**
- * Three configurable backend node slots:
- * - pc1: Primary Windows PC (e.g. RTX 4060 desktop)
- * - pc2: Secondary Windows PC (e.g. backup laptop/PC)
- * - cloud: 24/7 zero-key free cloud backend (e.g. Cloudflare Worker / Vercel)
- */
-export type BackendSlotId = 'pc1' | 'pc2' | 'cloud';
+export type GptSovitsLang = 'zh' | 'yue' | 'en' | 'auto';
 
-/**
- * Active routing selection:
- * - 'auto': Smart relay (PC 1 -> PC 2 -> 24h Cloud -> local Gemini key)
- * - 'pc1' | 'pc2' | 'cloud': Prefer that specific node first (with seamless failover when autoFailover is on)
- * - 'gemini': Direct browser call to Gemini TTS using local-only API key
- */
-export type ActiveRouteMode = 'auto' | BackendSlotId | 'gemini';
+export interface GeminiPrebuiltVoiceMeta {
+  id: string;
+  label: string;
+  tag: string;
+  ageFeel: string;
+  hint: string;
+  featured?: boolean;
+}
 
-export type NodeEnginePreference = 'auto' | 'edge' | 'gpu';
-
-export interface BackendNodeConfig {
-  id: BackendSlotId;
-  name: string;
-  endpointUrl: string;
-  preferredEngine: NodeEnginePreference;
+export interface ExtendedVoiceItem {
+  id: string;
+  displayName: string;
+  gender: string;
+  languageCode: string;
+  regionCode: string;
+  accent: string;
+  persona: string;
+  pitch: string;
+  context: string;
+  description: string;
+  voiceType: string;
 }
 
 export interface BookDocument {
@@ -53,32 +55,32 @@ export interface BookDocument {
   isBuiltIn?: boolean;
 }
 
-export interface VoiceProfile {
-  id: string;
-  name: string;
-  tag: string;
-  subtitle: string;
-  /** Edge Neural v2 voice name used by Cloudflare Worker & Windows PC 1-click backend */
-  edgeVoice: string;
-  /** Gemini 3.8 prebuilt female voice name */
-  geminiVoice: string;
-  /** Kokoro-82M voice ID when local Kokoro engine is active */
-  kokoroVoice: string;
-  /** When true, instructs PC backend to prefer local GPU voice (e.g. GPT-SoVITS) if running */
-  prefersGpu?: boolean;
-  dialect: Dialect;
-  locale: string;
-  featured?: boolean;
-  description: string;
-  sampleText: string;
+export interface GeminiDirectConfig {
+  /** User-provided Gemini API Key (AIza...), stored strictly in browser localStorage */
+  apiKey: string;
+  /** Official Gemini TTS model (defaults to fastest free gemini-3.8-flash-lite-tts) */
+  model: GeminiTtsModel;
+  /** Selected Gemini prebuilt or Extended Voice Library voice ID */
+  prebuiltVoice: string;
+  /** Human-readable voice display name */
+  voiceDisplayName: string;
+  /** Editable style prompt passed to speech_metadata.style on Gemini 3.8 TTS */
   stylePrompt: string;
+  /** User-favorited voice IDs */
+  favoriteVoices: string[];
 }
 
-export interface GeminiDirectConfig {
-  /** Stored strictly in browser localStorage; never uploaded to GitHub or any cloud worker */
-  apiKey: string;
-  model: GeminiTtsModel;
-  stylePrompt: string;
+export interface CustomLocalTtsConfig {
+  /** Custom GPT-SoVITS /tts endpoint URL (e.g. https://your-4060.ts.net/tts) */
+  endpointUrl: string;
+  /** Reference audio file path on the GPT-SoVITS server (ref_audio_path) */
+  refAudioPath: string;
+  /** Reference transcript matching the reference audio (prompt_text) */
+  promptText: string;
+  /** Language of prompt_text (prompt_lang) */
+  promptLang: GptSovitsLang;
+  /** Language of target text to synthesize (text_lang) */
+  textLang: GptSovitsLang;
 }
 
 export interface ReaderSettings {
@@ -88,15 +90,12 @@ export interface ReaderSettings {
   lineHeight: number; // 1.6 - 2.2
   autoScroll: boolean;
   autoWarmup: boolean;
-  voiceId: string;
+  ttsMode: TtsEngineMode;
   playbackRate: number; // 0.75 - 1.5
   pitchOffset: number; // -6 to +6
   scriptMode: boolean;
-  activeRoute: ActiveRouteMode;
-  /** Automatically fail over to PC 2 / 24h Cloud if active PC turns off or disconnects */
-  autoFailover: boolean;
-  backends: Record<BackendSlotId, BackendNodeConfig>;
   geminiDirect: GeminiDirectConfig;
+  customLocalTts: CustomLocalTtsConfig;
 }
 
 export interface ThemeMeta {

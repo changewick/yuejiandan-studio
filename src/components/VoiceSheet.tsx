@@ -1,91 +1,175 @@
-import React from 'react';
-import {Check, Cpu, Cloud, Loader2, Monitor, Settings2, Sparkles, Volume2, Zap} from 'lucide-react';
-import {VOICE_PROFILES} from '../data/voices';
-import type {ActiveRouteMode, ReaderSettings} from '../types/reader';
-import {resetRouteCooldowns} from '../utils/ttsBackendRouter';
+import React, {useEffect, useMemo, useState} from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  DownloadCloud,
+  Loader2,
+  Search,
+  Settings2,
+  Sparkles,
+  Star,
+  Volume2,
+  Zap,
+} from 'lucide-react';
+import {GEMINI_PREBUILT_VOICES} from '../data/voices';
+import type {ExtendedVoiceItem, ReaderSettings} from '../types/reader';
+import {loadExtendedVoices, saveExtendedVoices} from '../utils/storage';
+import {fetchGeminiVoiceLibrary, isChineseMandarinVoice} from '../utils/ttsClient';
 import {BottomSheet} from './BottomSheet';
 
 interface VoiceSheetProps {
   open: boolean;
   settings: ReaderSettings;
   previewingVoiceId: string | null;
-  activeNodeLabel: string | null;
   onUpdate: (patch: Partial<ReaderSettings>) => void;
   onPreviewVoice: (voiceId: string) => void;
-  onOpenNodeSettings: () => void;
+  onOpenEngineSettings: () => void;
   onClose: () => void;
 }
 
+type VoiceTab = 'builtin' | 'extended' | 'favorites';
 const SPEED_PRESETS = [0.85, 1.0, 1.15, 1.25, 1.5];
 
 export const VoiceSheet: React.FC<VoiceSheetProps> = ({
   open,
   settings,
   previewingVoiceId,
-  activeNodeLabel,
   onUpdate,
   onPreviewVoice,
-  onOpenNodeSettings,
+  onOpenEngineSettings,
   onClose,
 }) => {
-  const pc1Ready = settings.backends.pc1.endpointUrl.trim().length > 0;
-  const pc2Ready = settings.backends.pc2.endpointUrl.trim().length > 0;
-  const cloudReady = settings.backends.cloud.endpointUrl.trim().length > 0;
-  const geminiReady = settings.geminiDirect.apiKey.trim().length > 0;
-  const anyReady = pc1Ready || pc2Ready || cloudReady || geminiReady;
+  const [voiceTab, setVoiceTab] = useState<VoiceTab>('builtin');
+  const [showAllBuiltin, setShowAllBuiltin] = useState(false);
+  const [extendedVoices, setExtendedVoices] = useState<ExtendedVoiceItem[]>(() =>
+    loadExtendedVoices(),
+  );
+  const [onlyChineseExtended, setOnlyChineseExtended] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [loadingLibrary, setLoadingLibrary] = useState(false);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
 
-  const quickRoutes: Array<{
-    id: ActiveRouteMode;
-    label: string;
-    ready: boolean;
-    icon: React.ReactNode;
-  }> = [
-    {
-      id: 'auto',
-      label: '智能接力',
-      ready: anyReady,
-      icon: <Zap className="h-3.5 w-3.5" />,
-    },
-    {
-      id: 'pc1',
-      label: '电脑 1',
-      ready: pc1Ready,
-      icon: <Monitor className="h-3.5 w-3.5" />,
-    },
-    {
-      id: 'pc2',
-      label: '电脑 2',
-      ready: pc2Ready,
-      icon: <Monitor className="h-3.5 w-3.5" />,
-    },
-    {
-      id: 'cloud',
-      label: '24h 云端',
-      ready: cloudReady,
-      icon: <Cloud className="h-3.5 w-3.5" />,
-    },
-  ];
+  useEffect(() => {
+    if (open) {
+      setLibraryError(null);
+    }
+  }, [open]);
 
-  const handleSelectRoute = (route: ActiveRouteMode) => {
-    resetRouteCooldowns();
-    onUpdate({activeRoute: route});
+  const isGemini = settings.ttsMode === 'gemini';
+  const hasGeminiKey = settings.geminiDirect.apiKey.trim().length > 0;
+  const hasGptSovitsUrl = settings.customLocalTts.endpointUrl.trim().length > 0;
+
+  const favoriteSet = useMemo(
+    () => new Set(settings.geminiDirect.favoriteVoices),
+    [settings.geminiDirect.favoriteVoices],
+  );
+
+  const displayedBuiltin = useMemo(
+    () =>
+      showAllBuiltin
+        ? GEMINI_PREBUILT_VOICES
+        : GEMINI_PREBUILT_VOICES.filter((v) => v.featured),
+    [showAllBuiltin],
+  );
+
+  const filteredExtended = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return extendedVoices.filter((v) => {
+      if (onlyChineseExtended && !isChineseMandarinVoice(v)) return false;
+      if (!q) return true;
+      return `${v.displayName} ${v.id} ${v.languageCode} ${v.persona} ${v.description}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [extendedVoices, onlyChineseExtended, searchQuery]);
+
+  const favoriteItems = useMemo(() => {
+    const list: Array<{id: string; label: string; tag: string; desc: string}> = [];
+    const seen = new Set<string>();
+
+    for (const bv of GEMINI_PREBUILT_VOICES) {
+      if (favoriteSet.has(bv.id)) {
+        seen.add(bv.id);
+        list.push({
+          id: bv.id,
+          label: bv.label,
+          tag: `${bv.tag} · ${bv.ageFeel}`,
+          desc: bv.hint,
+        });
+      }
+    }
+    for (const ev of extendedVoices) {
+      if (favoriteSet.has(ev.id) && !seen.has(ev.id)) {
+        seen.add(ev.id);
+        list.push({
+          id: ev.id,
+          label: ev.displayName,
+          tag: ev.languageCode || '官方语音库',
+          desc: ev.description || ev.persona || 'Gemini 扩展女声',
+        });
+      }
+    }
+    return list;
+  }, [extendedVoices, favoriteSet]);
+
+  const selectGeminiVoice = (id: string, displayName: string) => {
+    onUpdate({
+      ttsMode: 'gemini',
+      geminiDirect: {
+        ...settings.geminiDirect,
+        prebuiltVoice: id,
+        voiceDisplayName: displayName,
+      },
+    });
+  };
+
+  const toggleFavorite = (id: string) => {
+    const exists = favoriteSet.has(id);
+    const nextFavs = exists
+      ? settings.geminiDirect.favoriteVoices.filter((v) => v !== id)
+      : [...settings.geminiDirect.favoriteVoices, id];
+    onUpdate({
+      geminiDirect: {
+        ...settings.geminiDirect,
+        favoriteVoices: nextFavs,
+      },
+    });
+  };
+
+  const handleLoadExtendedLibrary = async () => {
+    if (!hasGeminiKey) {
+      onOpenEngineSettings();
+      return;
+    }
+    setLoadingLibrary(true);
+    setLibraryError(null);
+    try {
+      const voices = await fetchGeminiVoiceLibrary(settings.geminiDirect.apiKey);
+      setExtendedVoices(voices);
+      saveExtendedVoices(voices);
+      setVoiceTab('extended');
+    } catch (err) {
+      setLibraryError(err instanceof Error ? err.message : '加载官方语音库失败');
+    } finally {
+      setLoadingLibrary(false);
+    }
   };
 
   return (
     <BottomSheet
       open={open}
-      title="音色与朗读节点"
+      title="音色与引擎切换"
       subtitle={
-        activeNodeLabel
-          ? `当前发声：${activeNodeLabel}`
-          : anyReady
-            ? '支持双电脑一键切换与 24h 云端无感接力'
-            : '尚未绑定节点 · 点下方可一键配置'
+        isGemini
+          ? `当前：Gemini 极速免费 (${settings.geminiDirect.voiceDisplayName})`
+          : '当前：本地 GPT-SoVITS 专属模型'
       }
       onClose={onClose}
     >
       <div className="space-y-5">
-        {/* 1-Tap Node Quick-Switcher Strip */}
+        {/* Clean 2-Mode Switcher: Gemini Fastest Free vs Local GPT-SoVITS */}
         <section
           className="rounded-2xl p-3.5"
           style={{
@@ -93,78 +177,85 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
             border: '1px solid var(--border-subtle)',
           }}
         >
-          <div className="mb-2.5 flex items-center justify-between gap-2">
+          <div className="mb-2.5 flex items-center justify-between">
             <span className="text-xs font-semibold" style={{color: 'var(--text-secondary)'}}>
-              发声通道一键切换
+              朗读引擎模式（点击即切）
             </span>
             <button
               type="button"
-              onClick={onOpenNodeSettings}
-              className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium active:opacity-80"
+              onClick={onOpenEngineSettings}
+              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium active:opacity-80"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: 'var(--accent)',
               }}
             >
               <Settings2 className="h-3.5 w-3.5" />
-              <span>绑定电脑 / 云端</span>
+              <span>配置 Key / 本地接口</span>
             </button>
           </div>
 
-          <div className="grid grid-cols-4 gap-1.5">
-            {quickRoutes.map((item) => {
-              const isSelected = settings.activeRoute === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleSelectRoute(item.id)}
-                  className="relative flex min-h-[42px] flex-col items-center justify-center gap-0.5 rounded-xl px-1.5 py-1.5 text-xs font-medium active:scale-[0.98]"
-                  style={{
-                    backgroundColor: isSelected ? 'var(--accent)' : 'var(--bg-elevated)',
-                    color: isSelected ? 'var(--accent-fg)' : 'var(--text-primary)',
-                    border: isSelected
-                      ? '1px solid var(--accent)'
-                      : '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <div className="flex items-center gap-1">
-                    {item.icon}
-                    <span className="truncate">{item.label}</span>
-                  </div>
-                  <span
-                    className="text-[10px]"
-                    style={{
-                      color: isSelected
-                        ? 'var(--accent-fg)'
-                        : item.ready
-                          ? 'var(--accent)'
-                          : 'var(--text-muted)',
-                      opacity: isSelected ? 0.9 : 1,
-                    }}
-                  >
-                    {item.id === 'auto'
-                      ? anyReady
-                        ? '自动择优'
-                        : '待配置'
-                      : item.ready
-                        ? '已绑定'
-                        : '未填地址'}
-                  </span>
-                </button>
-              );
-            })}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => onUpdate({ttsMode: 'gemini'})}
+              className="flex flex-col items-start rounded-xl px-3 py-2.5 text-left active:scale-[0.99]"
+              style={{
+                backgroundColor: isGemini ? 'var(--accent)' : 'var(--bg-elevated)',
+                color: isGemini ? 'var(--accent-fg)' : 'var(--text-primary)',
+                border: isGemini ? '1px solid var(--accent)' : '1px solid var(--border-subtle)',
+              }}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Zap className="h-3.5 w-3.5 shrink-0" />
+                <span>Gemini 极速免费</span>
+              </div>
+              <span
+                className="mt-0.5 text-[10px]"
+                style={{
+                  color: isGemini ? 'var(--accent-fg)' : 'var(--text-muted)',
+                  opacity: isGemini ? 0.92 : 1,
+                }}
+              >
+                {hasGeminiKey ? '已填 Key · 3.8 Lite 最快' : '未填免费 Key（点上方配置）'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onUpdate({ttsMode: 'gptsovits'})}
+              className="flex flex-col items-start rounded-xl px-3 py-2.5 text-left active:scale-[0.99]"
+              style={{
+                backgroundColor: !isGemini ? 'var(--accent)' : 'var(--bg-elevated)',
+                color: !isGemini ? 'var(--accent-fg)' : 'var(--text-primary)',
+                border: !isGemini ? '1px solid var(--accent)' : '1px solid var(--border-subtle)',
+              }}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Cpu className="h-3.5 w-3.5 shrink-0" />
+                <span>本地 GPT-SoVITS</span>
+              </div>
+              <span
+                className="mt-0.5 text-[10px]"
+                style={{
+                  color: !isGemini ? 'var(--accent-fg)' : 'var(--text-muted)',
+                  opacity: !isGemini ? 0.92 : 1,
+                }}
+              >
+                {hasGptSovitsUrl ? '已填本地 /tts 接口' : '保留专属 4060 本地接口'}
+              </span>
+            </button>
           </div>
         </section>
 
-        {/* Playback Speed Bar */}
+        {/* Playback Speed */}
         <section>
           <div className="mb-2 flex items-center justify-between text-xs">
             <span className="font-semibold" style={{color: 'var(--text-secondary)'}}>
               朗读语速
             </span>
             <span className="tabular-nums font-semibold" style={{color: 'var(--accent)'}}>
-              {settings.playbackRate.toFixed(2).replace(/\.?0+$/, '')}x
+              {settings.playbackRate}x
             </span>
           </div>
           <div className="grid grid-cols-5 gap-1.5">
@@ -189,93 +280,434 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
           </div>
         </section>
 
-        {/* Female Voice Profiles */}
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold" style={{color: 'var(--text-secondary)'}}>
-              精选女声音色（云端与双电脑通用）
-            </span>
-            <span style={{color: 'var(--text-muted)'}}>点右侧可试听</span>
-          </div>
-
-          {VOICE_PROFILES.map((voice) => {
-            const isSelected = settings.voiceId === voice.id;
-            const isPreviewing = previewingVoiceId === voice.id;
-
-            return (
+        {/* Mode 1: Gemini Voices */}
+        {isGemini ? (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
               <div
-                key={voice.id}
-                onClick={() => onUpdate({voiceId: voice.id})}
-                className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl p-3.5 active:scale-[0.99]"
+                className="grid flex-1 grid-cols-3 gap-1 rounded-xl p-1"
                 style={{
-                  backgroundColor: isSelected ? 'var(--bg-highlight)' : 'var(--bg-surface)',
-                  border: isSelected
-                    ? '1.5px solid var(--accent)'
-                    : '1px solid var(--border-subtle)',
+                  backgroundColor: 'var(--bg-surface)',
+                  border: '1px solid var(--border-subtle)',
                 }}
               >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-sm font-semibold">{voice.name}</span>
-                    <span
-                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                {(
+                  [
+                    {id: 'builtin', label: '精选女声'},
+                    {id: 'extended', label: `官方库(${extendedVoices.length})`},
+                    {id: 'favorites', label: `收藏(${favoriteItems.length})`},
+                  ] as const
+                ).map((tab) => {
+                  const active = voiceTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setVoiceTab(tab.id)}
+                      className="min-h-[34px] rounded-lg text-xs font-semibold"
                       style={{
-                        backgroundColor: voice.prefersGpu
-                          ? 'var(--accent)'
-                          : 'var(--accent-soft)',
-                        color: voice.prefersGpu ? 'var(--accent-fg)' : 'var(--accent)',
+                        backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                        color: active ? 'var(--accent)' : 'var(--text-secondary)',
                       }}
                     >
-                      {voice.prefersGpu ? (
-                        <Cpu className="h-2.5 w-2.5" />
-                      ) : (
-                        <Sparkles className="h-2.5 w-2.5" />
-                      )}
-                      {voice.tag}
-                    </span>
-                    {isSelected && (
-                      <Check className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
-                    )}
-                  </div>
-                  <p
-                    className="mt-1 text-xs leading-relaxed"
-                    style={{color: 'var(--text-secondary)'}}
-                  >
-                    {voice.subtitle}
-                  </p>
-                </div>
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleLoadExtendedLibrary()}
+                disabled={loadingLibrary}
+                className="flex min-h-[38px] shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-semibold active:opacity-85"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent)',
+                }}
+              >
+                {loadingLibrary ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <DownloadCloud className="h-3.5 w-3.5" />
+                )}
+                <span>加载更多官方语音库</span>
+              </button>
+            </div>
+
+            {libraryError && (
+              <div className="rounded-xl p-2.5 text-xs text-[#b43c2f]" style={{backgroundColor: 'var(--bg-surface)'}}>
+                {libraryError}
+              </div>
+            )}
+
+            {voiceTab === 'builtin' && (
+              <div className="space-y-2">
+                {displayedBuiltin.map((v) => {
+                  const isSelected = settings.geminiDirect.prebuiltVoice === v.id;
+                  const isFav = favoriteSet.has(v.id);
+                  const isPreviewing = previewingVoiceId === v.id;
+
+                  return (
+                    <div
+                      key={v.id}
+                      onClick={() => selectGeminiVoice(v.id, v.label)}
+                      className="flex cursor-pointer items-center justify-between gap-2.5 rounded-2xl p-3.5 active:scale-[0.99]"
+                      style={{
+                        backgroundColor: isSelected ? 'var(--bg-highlight)' : 'var(--bg-surface)',
+                        border: isSelected
+                          ? '1.5px solid var(--accent)'
+                          : '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-semibold">{v.label}</span>
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--accent-soft)',
+                              color: 'var(--accent)',
+                            }}
+                          >
+                            <Sparkles className="h-2.5 w-2.5" />
+                            {v.tag} · {v.ageFeel}
+                          </span>
+                          {isSelected && (
+                            <Check className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
+                          )}
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
+                          {v.hint}
+                        </p>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleFavorite(v.id);
+                          }}
+                          aria-label="收藏音色"
+                          className="flex h-9 w-9 items-center justify-center rounded-xl"
+                          style={{color: isFav ? 'var(--accent)' : 'var(--text-muted)'}}
+                        >
+                          <Star className="h-4 w-4" fill={isFav ? 'currentColor' : 'none'} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectGeminiVoice(v.id, v.label);
+                            onPreviewVoice(v.id);
+                          }}
+                          className="flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            color: 'var(--text-primary)',
+                            border: '1px solid var(--border-strong)',
+                          }}
+                        >
+                          {isPreviewing ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" style={{color: 'var(--accent)'}} />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5" style={{color: 'var(--accent)'}} />
+                          )}
+                          <span>试听</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
 
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onUpdate({voiceId: voice.id});
-                    onPreviewVoice(voice.id);
+                  onClick={() => setShowAllBuiltin((s) => !s)}
+                  className="flex min-h-[36px] w-full items-center justify-center gap-1 rounded-xl text-xs font-medium"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    color: 'var(--text-secondary)',
                   }}
-                  aria-label={`试听 ${voice.name}`}
-                  className="flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl px-3 text-xs font-medium active:opacity-85"
+                >
+                  {showAllBuiltin ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>收起更多预置女声</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>展开全部 {GEMINI_PREBUILT_VOICES.length} 款预置女声</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {voiceTab === 'extended' && (
+              <div className="space-y-2.5">
+                {extendedVoices.length === 0 ? (
+                  <div
+                    className="rounded-2xl p-5 text-center text-xs"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    点击右上角「加载更多官方语音库」，即可用你的 Gemini Key 拉取官方中文与多语种女声列表。
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <Search
+                          className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5"
+                          style={{color: 'var(--text-muted)'}}
+                        />
+                        <input
+                          type="text"
+                          placeholder="搜索音色名或风格…"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          className="min-h-[34px] w-full rounded-xl pr-3 pl-8 text-xs outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            border: '1px solid var(--border-subtle)',
+                          }}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setOnlyChineseExtended((v) => !v)}
+                        className="min-h-[34px] shrink-0 rounded-xl px-2.5 text-xs font-medium"
+                        style={{
+                          backgroundColor: onlyChineseExtended ? 'var(--accent)' : 'var(--bg-surface)',
+                          color: onlyChineseExtended ? 'var(--accent-fg)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        {onlyChineseExtended ? '仅中文普通话' : '全部女声'}
+                      </button>
+                    </div>
+
+                    <div className="max-h-72 space-y-2 overflow-y-auto pr-0.5">
+                      {filteredExtended.slice(0, 50).map((ev) => {
+                        const isSelected = settings.geminiDirect.prebuiltVoice === ev.id;
+                        const isFav = favoriteSet.has(ev.id);
+                        const isPreviewing = previewingVoiceId === ev.id;
+
+                        return (
+                          <div
+                            key={ev.id}
+                            onClick={() => selectGeminiVoice(ev.id, ev.displayName)}
+                            className="flex cursor-pointer items-center justify-between gap-2 rounded-xl p-3"
+                            style={{
+                              backgroundColor: isSelected ? 'var(--bg-highlight)' : 'var(--bg-surface)',
+                              border: isSelected
+                                ? '1.5px solid var(--accent)'
+                                : '1px solid var(--border-subtle)',
+                            }}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-xs font-semibold">{ev.displayName}</span>
+                                {ev.languageCode && (
+                                  <span
+                                    className="rounded px-1.5 py-0.5 text-[10px]"
+                                    style={{
+                                      backgroundColor: 'var(--accent-soft)',
+                                      color: 'var(--accent)',
+                                    }}
+                                  >
+                                    {ev.languageCode}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 truncate text-[11px]" style={{color: 'var(--text-muted)'}}>
+                                {ev.description || ev.persona || ev.id}
+                              </p>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleFavorite(ev.id);
+                                }}
+                                className="flex h-8 w-8 items-center justify-center rounded-lg"
+                                style={{color: isFav ? 'var(--accent)' : 'var(--text-muted)'}}
+                              >
+                                <Star className="h-3.5 w-3.5" fill={isFav ? 'currentColor' : 'none'} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectGeminiVoice(ev.id, ev.displayName);
+                                  onPreviewVoice(ev.id);
+                                }}
+                                className="flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-xs"
+                                style={{
+                                  backgroundColor: 'var(--bg-elevated)',
+                                  border: '1px solid var(--border-strong)',
+                                }}
+                              >
+                                {isPreviewing ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Volume2 className="h-3 w-3" />
+                                )}
+                                <span>试听</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {voiceTab === 'favorites' && (
+              <div className="space-y-2">
+                {favoriteItems.length === 0 ? (
+                  <div
+                    className="rounded-2xl p-5 text-center text-xs"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    点击音色卡片右侧的星标即可收藏常用女声。
+                  </div>
+                ) : (
+                  favoriteItems.map((item) => {
+                    const isSelected = settings.geminiDirect.prebuiltVoice === item.id;
+                    const isPreviewing = previewingVoiceId === item.id;
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => selectGeminiVoice(item.id, item.label)}
+                        className="flex cursor-pointer items-center justify-between gap-2.5 rounded-2xl p-3.5"
+                        style={{
+                          backgroundColor: isSelected ? 'var(--bg-highlight)' : 'var(--bg-surface)',
+                          border: isSelected
+                            ? '1.5px solid var(--accent)'
+                            : '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-sm font-semibold">{item.label}</span>
+                            <span
+                              className="rounded-full px-2 py-0.5 text-[10px]"
+                              style={{
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent)',
+                              }}
+                            >
+                              {item.tag}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs" style={{color: 'var(--text-secondary)'}}>
+                            {item.desc}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectGeminiVoice(item.id, item.label);
+                            onPreviewVoice(item.id);
+                          }}
+                          className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            border: '1px solid var(--border-strong)',
+                          }}
+                        >
+                          {isPreviewing ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5" />
+                          )}
+                          <span>试听</span>
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </section>
+        ) : (
+          /* Mode 2: Local GPT-SoVITS Summary Card */
+          <section
+            className="space-y-3 rounded-2xl p-4"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold">本地 GPT-SoVITS 专属模型</span>
+              <span
+                className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                style={{
+                  backgroundColor: hasGptSovitsUrl ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                  color: hasGptSovitsUrl ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+              >
+                {hasGptSovitsUrl ? '已配置接口' : '待填写接口地址'}
+              </span>
+            </div>
+
+            <div className="space-y-1 text-xs" style={{color: 'var(--text-secondary)'}}>
+              <p className="truncate">
+                接口：{settings.customLocalTts.endpointUrl || '尚未填写（例如 https://你的4060地址/tts）'}
+              </p>
+              {settings.customLocalTts.refAudioPath && (
+                <p className="truncate">参考音频：{settings.customLocalTts.refAudioPath}</p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onOpenEngineSettings}
+                className="flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold"
+                style={{
+                  backgroundColor: 'var(--accent)',
+                  color: 'var(--accent-fg)',
+                }}
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>填写 / 修改 GPT-SoVITS 接口参数</span>
+              </button>
+
+              {hasGptSovitsUrl && (
+                <button
+                  type="button"
+                  onClick={() => onPreviewVoice('gptsovits-local')}
+                  className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-medium"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     color: 'var(--text-primary)',
                     border: '1px solid var(--border-strong)',
                   }}
                 >
-                  {isPreviewing ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" style={{color: 'var(--accent)'}} />
-                      <span>试听中</span>
-                    </>
+                  {previewingVoiceId === 'gptsovits-local' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <>
-                      <Volume2 className="h-3.5 w-3.5" style={{color: 'var(--accent)'}} />
-                      <span>试听</span>
-                    </>
+                    <Volume2 className="h-3.5 w-3.5" />
                   )}
+                  <span>试听一句</span>
                 </button>
-              </div>
-            );
-          })}
-        </section>
+              )}
+            </div>
+          </section>
+        )}
       </div>
     </BottomSheet>
   );
