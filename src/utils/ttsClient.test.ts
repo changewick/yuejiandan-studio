@@ -11,6 +11,7 @@ import {
   isAbortError,
   isChineseMandarinVoice,
   isPcCoolingDown,
+  probeLocalBackendHealth,
   RateLimitError,
   resetGeminiModelResolutionCache,
   resetPcFailoverCooldowns,
@@ -369,5 +370,25 @@ describe('synthesizeGptSovits local model interface', () => {
 
     expect(res2.type).toBe('audio/mpeg');
     expect(hitUrls).toEqual(['https://pc2.tailxxxx.ts.net/tts']);
+  });
+
+  it('surfaces lastGeminiError returned by PC /health endpoint for mobile diagnostics', async () => {
+    globalThis.fetch = (async () => {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          engine: 'gemini+edge-v2',
+          cacheCount: 12,
+          lastGeminiError: '无法连接本机代理 http://127.0.0.1:7890',
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    const health = await probeLocalBackendHealth('https://win-8dp545mvpn9.tail4613b9.ts.net');
+    expect(health.ok).toBe(true);
+    expect(health.message).toContain('gemini+edge-v2');
+    expect(health.message).toContain('硬盘已缓存 12 段');
+    expect(health.message).toContain('无法连接本机代理 http://127.0.0.1:7890');
   });
 });

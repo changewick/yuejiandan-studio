@@ -25,6 +25,7 @@ import {
 } from 'node:fs';
 import http, {createServer} from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import {hostname, platform} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import tls from 'node:tls';
@@ -72,6 +73,7 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Gemini-Api-Key',
+  'Access-Control-Expose-Headers': 'X-Qingyun-Engine, X-Qingyun-Gemini-Error',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -82,7 +84,7 @@ const DEFAULT_CONFIG = {
   geminiModel: 'gemini-3.8-flash-lite-tts',
   geminiVoice: 'Leda',
   geminiStylePrompt: DEFAULT_GEMINI_STYLE,
-  httpProxy: '', // e.g. http://127.0.0.1:7897 or http://127.0.0.1:7890
+  httpProxy: '', // e.g. http://127.0.0.1:7897 or 127.0.0.1:7890
   gptSovitsUrl: 'http://127.0.0.1:9880/tts',
   gptSovitsRefAudioPath: '',
   gptSovitsPromptText: '',
@@ -95,12 +97,46 @@ const DEFAULT_CONFIG = {
 let detectedTailscaleUrl = '';
 const geminiCooldownUntil = new Map(); // model -> epoch ms
 const inFlightSynth = new Map(); // cacheHash -> Promise
+const localGpuSkipUntil = new Map(); // url -> epoch ms (60s negative cache)
+let cachedGpuStatus = {value: null, expiresAt: 0};
+let lastGeminiErrorMessage = '';
+let activeForegroundTts = 0;
 
 // Background whole-article prefetch queue
 const prefetchQueue = [];
 const prefetchQueuedKeys = new Set();
 let prefetchRunning = false;
 let prefetchCompletedCount = 0;
+
+export function normalizeProxyUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+
+  let candidate = trimmed;
+  if (/^:?\d{2,5}$/.test(candidate)) {
+    candidate = `http://127.0.0.1:${candidate.replace(/^:/, '')}`;
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    if (!/^https?:\/\//i.test(candidate)) {
+      return '';
+    }
+  } else {
+    candidate = `http://${candidate}`;
+  }
+
+  candidate = candidate.replace(/\/+$/, '');
+  try {
+    const u = new URL(candidate);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
+      return '';
+    }
+    if (u.username || u.password) {
+      return u.href.replace(/\/+$/, '');
+    }
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
 
 function ensureCacheDir() {
   if (!existsSync(CACHE_DIR)) {
@@ -114,7 +150,11 @@ export function loadConfig() {
   }
   try {
     const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8'));
-    return {...DEFAULT_CONFIG, ...parsed};
+    const merged = {...DEFAULT_CONFIG, ...parsed};
+    if (typeof merged.httpProxy === 'string') {
+      merged.httpProxy = normalizeProxyUrl(merged.httpProxy);
+    }
+    return merged;
   } catch {
     return {...DEFAULT_CONFIG};
   }
@@ -127,12 +167,16 @@ function saveConfig(patch) {
     next.tailscaleUrl = next.tailscaleUrl.trim().replace(/\/+$/, '');
   }
   if (typeof next.httpProxy === 'string') {
-    next.httpProxy = next.httpProxy.trim().replace(/\/+$/, '');
+    next.httpProxy = normalizeProxyUrl(next.httpProxy);
   }
   if (typeof next.geminiApiKey === 'string') {
     next.geminiApiKey = next.geminiApiKey.trim();
   }
   writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf-8');
+  geminiCooldownUntil.clear();
+  localGpuSkipUntil.clear();
+  cachedGpuStatus = {value: null, expiresAt: 0};
+  lastGeminiErrorMessage = '';
   return next;
 }
 
@@ -246,49 +290,285 @@ function clearDiskCache() {
 // Works seamlessly with Clash (7897 / 7890) & v2ray (10809 / 10808)
 // ============================================================================
 
-function openProxiedTlsSocket(proxyUrlStr, targetHost, targetPort, timeoutMs) {
+export function openProxyTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 3500) {
   return new Promise((resolve, reject) => {
-    const proxyUrl = new URL(proxyUrlStr);
-    const connectReq = http.request({
+    const normalized = normalizeProxyUrl(proxyUrlStr);
+    if (!normalized) {
+      reject(new Error(`本机代理地址格式无效：${proxyUrlStr}`));
+      return;
+    }
+
+    const proxyUrl = new URL(normalized);
+    const socket = net.connect({
       host: proxyUrl.hostname,
       port: Number(proxyUrl.port) || 80,
-      method: 'CONNECT',
-      path: `${targetHost}:${targetPort}`,
-      headers: {
-        Host: `${targetHost}:${targetPort}`,
-      },
     });
+
+    let settled = false;
+    let buf = Buffer.alloc(0);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off('connect', onConnect);
+      socket.off('data', onData);
+      socket.off('error', onError);
+      socket.off('close', onClose);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!socket.destroyed) socket.destroy();
+      reject(err);
+    };
 
     const timer = setTimeout(() => {
-      connectReq.destroy(new Error(`连接本机代理 ${proxyUrlStr} 超时`));
+      fail(new Error(`连接本机代理 ${normalized} 超时`));
     }, timeoutMs);
 
-    connectReq.on('connect', (res, socket) => {
-      clearTimeout(timer);
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        reject(new Error(`本机代理拒绝隧道 (HTTP ${res.statusCode})`));
+    const onConnect = () => {
+      const reqLines = [
+        `CONNECT ${targetHost}:${targetPort} HTTP/1.1`,
+        `Host: ${targetHost}:${targetPort}`,
+        'Proxy-Connection: Keep-Alive',
+      ];
+      if (proxyUrl.username || proxyUrl.password) {
+        const creds = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
+        reqLines.push(`Proxy-Authorization: Basic ${Buffer.from(creds).toString('base64')}`);
+      }
+      socket.write(`${reqLines.join('\r\n')}\r\n\r\n`);
+    };
+
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length > 16384) {
+        fail(new Error(`本机代理响应头过大`));
         return;
       }
-      const tlsSocket = tls.connect({
-        socket,
-        servername: targetHost,
-      });
-      tlsSocket.once('secureConnect', () => resolve(tlsSocket));
-      tlsSocket.once('error', reject);
-    });
+      const headerEnd = buf.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return;
 
-    connectReq.on('error', (err) => {
-      clearTimeout(timer);
-      reject(new Error(`无法连接本机代理 ${proxyUrlStr}：${err.message}`));
-    });
-    connectReq.end();
+      const headerText = buf.subarray(0, headerEnd).toString('latin1');
+      const statusMatch = headerText.match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+      const statusCode = Number(statusMatch?.[1] || 0);
+      if (statusCode !== 200) {
+        fail(new Error(`本机代理拒绝隧道 (HTTP ${statusCode})`));
+        return;
+      }
+
+      if (settled) return;
+      settled = true;
+      cleanup();
+
+      const extra = buf.subarray(headerEnd + 4);
+      if (extra.length > 0) {
+        socket.pause();
+        socket.unshift(extra);
+      }
+      resolve(socket);
+    };
+
+    const onError = (err) => {
+      fail(new Error(`无法连接本机代理 ${normalized}：${err.message}`));
+    };
+
+    const onClose = () => {
+      fail(new Error(`本机代理 ${normalized} 意外断开`));
+    };
+
+    socket.on('connect', onConnect);
+    socket.on('data', onData);
+    socket.on('error', onError);
+    socket.on('close', onClose);
   });
 }
 
-async function httpRequestBuffer(
+export function decodeChunkedBuffer(rawBuf) {
+  const out = [];
+  let offset = 0;
+
+  while (offset < rawBuf.length) {
+    const lineEnd = rawBuf.indexOf('\r\n', offset);
+    if (lineEnd === -1) {
+      return {done: false, buffer: Buffer.concat(out)};
+    }
+    const sizeLine = rawBuf.subarray(offset, lineEnd).toString('ascii').split(';')[0].trim();
+    if (!sizeLine) {
+      offset = lineEnd + 2;
+      continue;
+    }
+    const chunkSize = Number.parseInt(sizeLine, 16);
+    if (!Number.isFinite(chunkSize) || chunkSize < 0) {
+      return {done: true, buffer: Buffer.concat(out)};
+    }
+    if (chunkSize === 0) {
+      const trailerEnd = rawBuf.indexOf('\r\n', lineEnd + 2);
+      if (trailerEnd === -1 && rawBuf.length < lineEnd + 4) {
+        return {done: false, buffer: Buffer.concat(out)};
+      }
+      return {done: true, buffer: Buffer.concat(out)};
+    }
+
+    const dataStart = lineEnd + 2;
+    const dataEnd = dataStart + chunkSize;
+    if (dataEnd + 2 > rawBuf.length) {
+      return {done: false, buffer: Buffer.concat(out)};
+    }
+    out.push(rawBuf.subarray(dataStart, dataEnd));
+    offset = dataEnd + 2;
+  }
+
+  return {done: false, buffer: Buffer.concat(out)};
+}
+
+async function httpsRequestOverTunnel({
+  u,
+  method,
+  reqHeaders,
+  bodyBuf,
+  timeoutMs,
+  proxyUrl,
+  tlsOptions,
+}) {
+  const startedAt = Date.now();
+  const tunnelSocket = await openProxyTunnel(
+    proxyUrl,
+    u.hostname,
+    Number(u.port) || 443,
+    Math.min(timeoutMs, 3500),
+  );
+  const remainingMs = Math.max(500, timeoutMs - (Date.now() - startedAt));
+
+  return new Promise((resolve, reject) => {
+    const connectOpts = {
+      socket: tunnelSocket,
+      ...(net.isIP(u.hostname) ? {} : {servername: u.hostname}),
+      ...(tlsOptions || {}),
+    };
+    const tlsSocket = tls.connect(connectOpts);
+
+    let settled = false;
+    let headersParsed = false;
+    let status = 0;
+    let parsedHeaders = {};
+    let recvBuf = Buffer.alloc(0);
+
+    const cleanup = () => {
+      clearTimeout(overallTimer);
+    };
+
+    const finishOk = (buffer) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        tlsSocket.end();
+      } catch {
+        // ignore
+      }
+      resolve({status, headers: parsedHeaders, buffer});
+    };
+
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!tlsSocket.destroyed) tlsSocket.destroy();
+      if (!tunnelSocket.destroyed) tunnelSocket.destroy();
+      reject(err);
+    };
+
+    const overallTimer = setTimeout(() => {
+      finishErr(new Error('请求超时'));
+    }, remainingMs);
+
+    const headerLines = [
+      `${method} ${u.pathname}${u.search} HTTP/1.1`,
+      `Host: ${u.port ? `${u.hostname}:${u.port}` : u.hostname}`,
+      'Connection: close',
+      'Accept-Encoding: identity',
+    ];
+    if (bodyBuf) {
+      headerLines.push(`Content-Length: ${bodyBuf.length}`);
+    }
+    const reserved = new Set(['host', 'connection', 'accept-encoding', 'content-length']);
+    for (const [k, v] of Object.entries(reqHeaders || {})) {
+      if (v === undefined || v === null) continue;
+      if (reserved.has(k.toLowerCase())) continue;
+      headerLines.push(`${k}: ${v}`);
+    }
+
+    tlsSocket.once('secureConnect', () => {
+      tlsSocket.write(Buffer.from(`${headerLines.join('\r\n')}\r\n\r\n`, 'latin1'));
+      if (bodyBuf && bodyBuf.length > 0) {
+        tlsSocket.write(bodyBuf);
+      }
+    });
+
+    tlsSocket.on('data', (chunk) => {
+      if (settled) return;
+      recvBuf = Buffer.concat([recvBuf, chunk]);
+
+      if (!headersParsed) {
+        const headerEnd = recvBuf.indexOf('\r\n\r\n');
+        if (headerEnd === -1) return;
+        const headerText = recvBuf.subarray(0, headerEnd).toString('latin1');
+        recvBuf = recvBuf.subarray(headerEnd + 4);
+        const lines = headerText.split('\r\n');
+        status = Number(lines[0]?.match(/^HTTP\/1\.[01]\s+(\d{3})/i)?.[1] || 0);
+        parsedHeaders = {};
+        for (let i = 1; i < lines.length; i += 1) {
+          const idx = lines[i].indexOf(':');
+          if (idx > 0) {
+            const key = lines[i].slice(0, idx).trim().toLowerCase();
+            const val = lines[i].slice(idx + 1).trim();
+            parsedHeaders[key] = parsedHeaders[key] ? `${parsedHeaders[key]}, ${val}` : val;
+          }
+        }
+        headersParsed = true;
+      }
+
+      const te = String(parsedHeaders['transfer-encoding'] || '').toLowerCase();
+      if (te.includes('chunked')) {
+        const decoded = decodeChunkedBuffer(recvBuf);
+        if (decoded.done) {
+          finishOk(decoded.buffer);
+        }
+        return;
+      }
+
+      const clRaw = parsedHeaders['content-length'];
+      if (clRaw !== undefined && Number.isFinite(Number(clRaw))) {
+        const expectedLen = Math.max(0, Number(clRaw));
+        if (recvBuf.length >= expectedLen) {
+          finishOk(Buffer.from(recvBuf.subarray(0, expectedLen)));
+        }
+      }
+    });
+
+    tlsSocket.on('end', () => {
+      if (settled) return;
+      if (!headersParsed) {
+        finishErr(new Error('代理响应不完整'));
+        return;
+      }
+      const te = String(parsedHeaders['transfer-encoding'] || '').toLowerCase();
+      if (te.includes('chunked')) {
+        finishOk(decodeChunkedBuffer(recvBuf).buffer);
+      } else {
+        finishOk(recvBuf);
+      }
+    });
+
+    tlsSocket.on('error', finishErr);
+    tunnelSocket.on('error', finishErr);
+  });
+}
+
+export async function httpRequestBuffer(
   targetUrl,
-  {method = 'GET', headers = {}, body = null, timeoutMs = 15000, proxyUrl = ''} = {},
+  {method = 'GET', headers = {}, body = null, timeoutMs = 15000, proxyUrl = '', tlsOptions = undefined} = {},
 ) {
   const u = new URL(targetUrl);
   const bodyBuf =
@@ -303,44 +583,83 @@ async function httpRequestBuffer(
     reqHeaders['Content-Length'] = bodyBuf.length;
   }
 
-  let customAgent = undefined;
-  if (proxyUrl && u.protocol === 'https:') {
-    const tlsSock = await openProxiedTlsSocket(
-      proxyUrl,
-      u.hostname,
-      Number(u.port) || 443,
-      Math.min(timeoutMs, 8000),
-    );
-    customAgent = new https.Agent({keepAlive: false});
-    customAgent.createConnection = () => tlsSock;
+  const rawProxy = String(proxyUrl || '').trim();
+  const normalizedProxy = rawProxy ? normalizeProxyUrl(rawProxy) : '';
+  if (rawProxy && !normalizedProxy) {
+    throw new Error(`本机代理地址格式无效：${rawProxy}`);
+  }
+
+  if (normalizedProxy && u.protocol === 'https:') {
+    return httpsRequestOverTunnel({
+      u,
+      method,
+      reqHeaders,
+      bodyBuf,
+      timeoutMs,
+      proxyUrl: normalizedProxy,
+      tlsOptions,
+    });
   }
 
   return new Promise((resolve, reject) => {
     const lib = u.protocol === 'https:' ? https : http;
+    let settled = false;
+    let overallTimer = null;
+
+    const cleanupTimers = () => {
+      if (overallTimer !== null) {
+        clearTimeout(overallTimer);
+        overallTimer = null;
+      }
+    };
+
     const req = lib.request(
       u,
       {
         method,
         headers: reqHeaders,
-        agent: customAgent,
+        ...(tlsOptions && u.protocol === 'https:' ? tlsOptions : {}),
       },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
+          cleanupTimers();
+          if (settled) return;
+          settled = true;
           resolve({
             status: res.statusCode || 0,
             headers: res.headers,
             buffer: Buffer.concat(chunks),
           });
         });
+        res.on('error', (err) => {
+          cleanupTimers();
+          if (settled) return;
+          settled = true;
+          reject(err);
+        });
       },
     );
+
+    overallTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      req.destroy(new Error('请求超时'));
+      reject(new Error('请求超时'));
+    }, timeoutMs);
 
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error('请求超时'));
     });
-    req.on('error', reject);
+
+    req.on('error', (err) => {
+      cleanupTimers();
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+
     if (bodyBuf) req.write(bodyBuf);
     req.end();
   });
@@ -382,13 +701,23 @@ function getGeminiModelOrder(primary) {
   return ready.length > 0 ? ready : unique;
 }
 
-async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryModel, proxyUrl}) {
+function isNetworkOrProxyError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  if (['ECONNREFUSED', 'ENOTFOUND', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'EAI_AGAIN'].includes(code)) {
+    return true;
+  }
+  const msg = String(err?.message || '');
+  return /本机代理|请求超时|超时|invalid url|socket hang up|econnrefused|enotfound|etimedout/i.test(msg);
+}
+
+export async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryModel, proxyUrl}) {
   if (!apiKey) {
     throw new Error('电脑端尚未填写 Gemini API Key');
   }
 
-  const effectiveProxy =
-    proxyUrl || process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || '';
+  const effectiveProxy = normalizeProxyUrl(
+    proxyUrl || process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || '',
+  );
   const models = getGeminiModelOrder(primaryModel);
   let lastError = null;
 
@@ -423,7 +752,7 @@ async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryModel, p
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body,
-        timeoutMs: 18000,
+        timeoutMs: 10000,
         proxyUrl: effectiveProxy,
       });
 
@@ -460,6 +789,7 @@ async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryModel, p
         rawBytes.toString('ascii', 0, 4) === 'RIFF' &&
         rawBytes.toString('ascii', 8, 12) === 'WAVE';
 
+      lastGeminiErrorMessage = '';
       if (isRiff) {
         return {buffer: rawBytes, contentType: 'audio/wav', engine: `gemini:${model}`};
       }
@@ -474,11 +804,16 @@ async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryModel, p
     } catch (err) {
       lastError = err;
       if (String(err?.message || '').includes('无效或无权限')) {
+        lastGeminiErrorMessage = String(err.message).slice(0, 140);
         throw err;
+      }
+      if (isNetworkOrProxyError(err)) {
+        break;
       }
     }
   }
 
+  lastGeminiErrorMessage = String(lastError?.message || 'Gemini 暂时不可用').slice(0, 140);
   throw lastError || new Error('Gemini 暂时不可用');
 }
 
@@ -486,27 +821,111 @@ async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryModel, p
 // Tier 2: Local 4060 GPU Bridge (GPT-SoVITS 9880 / Kokoro 8880)
 // ============================================================================
 
-async function detectLocalGpuStatus(cfg) {
-  try {
-    const u = new URL(cfg.gptSovitsUrl);
-    const r = await httpRequestBuffer(`${u.origin}/`, {method: 'GET', timeoutMs: 450});
-    if (r.status > 0 && r.status < 500) return {ready: true, type: 'gpt-sovits'};
-  } catch {
-    // ignore
-  }
-  try {
-    const kokoroHealth = cfg.kokoroUrl.replace(/\/v1\/audio\/speech.*$/i, '/health');
-    const r = await httpRequestBuffer(kokoroHealth, {method: 'GET', timeoutMs: 450});
-    if (r.status >= 200 && r.status < 300) return {ready: true, type: 'kokoro'};
-  } catch {
-    // ignore
-  }
-  return {ready: false, type: null};
+export function resetLocalGpuProbeCache() {
+  localGpuSkipUntil.clear();
+  cachedGpuStatus = {value: null, expiresAt: 0};
 }
 
-async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
+export function isLocalPortReachable(urlStr, timeoutMs = 350) {
+  return new Promise((resolve) => {
+    let u;
+    try {
+      u = new URL(urlStr);
+    } catch {
+      resolve(false);
+      return;
+    }
+
+    const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+    let settled = false;
+    const sock = net.connect({host: u.hostname, port});
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(false);
+    }, timeoutMs);
+
+    sock.once('connect', () => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(true);
+    });
+
+    sock.once('error', () => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(false);
+    });
+  });
+}
+
+async function shouldTryLocalUrl(urlStr) {
+  if (!urlStr) return false;
+  if ((localGpuSkipUntil.get(urlStr) || 0) > Date.now()) {
+    return false;
+  }
+  const open = await isLocalPortReachable(urlStr, 350);
+  if (!open) {
+    localGpuSkipUntil.set(urlStr, Date.now() + 60_000);
+    return false;
+  }
+  return true;
+}
+
+async function detectLocalGpuStatus(cfg, forceRefresh = false) {
+  if (!forceRefresh && cachedGpuStatus.value && cachedGpuStatus.expiresAt > Date.now()) {
+    return cachedGpuStatus.value;
+  }
+
+  const checkGpt = async () => {
+    if (!cfg.gptSovitsUrl) return null;
+    try {
+      const open = await isLocalPortReachable(cfg.gptSovitsUrl, 350);
+      if (!open) {
+        localGpuSkipUntil.set(cfg.gptSovitsUrl, Date.now() + 60_000);
+        return null;
+      }
+      const u = new URL(cfg.gptSovitsUrl);
+      const r = await httpRequestBuffer(`${u.origin}/`, {method: 'GET', timeoutMs: 450});
+      if (r.status > 0 && r.status < 500) return {ready: true, type: 'gpt-sovits'};
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  const checkKokoro = async () => {
+    if (!cfg.kokoroUrl) return null;
+    try {
+      const open = await isLocalPortReachable(cfg.kokoroUrl, 350);
+      if (!open) {
+        localGpuSkipUntil.set(cfg.kokoroUrl, Date.now() + 60_000);
+        return null;
+      }
+      const kokoroHealth = cfg.kokoroUrl.replace(/\/v1\/audio\/speech.*$/i, '/health');
+      const r = await httpRequestBuffer(kokoroHealth, {method: 'GET', timeoutMs: 450});
+      if (r.status >= 200 && r.status < 300) return {ready: true, type: 'kokoro'};
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  const [gptRes, kokoroRes] = await Promise.all([checkGpt(), checkKokoro()]);
+  const result = gptRes || kokoroRes || {ready: false, type: null};
+  cachedGpuStatus = {value: result, expiresAt: Date.now() + 15_000};
+  return result;
+}
+
+export async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
   const gptUrl = cfg.gptSovitsUrl;
-  if (gptUrl) {
+  if (gptUrl && (await shouldTryLocalUrl(gptUrl))) {
     try {
       const payload = {
         text,
@@ -531,11 +950,11 @@ async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
         };
       }
     } catch {
-      // GPT-SoVITS not running
+      localGpuSkipUntil.set(gptUrl, Date.now() + 60_000);
     }
   }
 
-  if (cfg.kokoroUrl) {
+  if (cfg.kokoroUrl && (await shouldTryLocalUrl(cfg.kokoroUrl))) {
     try {
       const res = await httpRequestBuffer(cfg.kokoroUrl, {
         method: 'POST',
@@ -556,7 +975,7 @@ async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
         };
       }
     } catch {
-      // Kokoro not running
+      localGpuSkipUntil.set(cfg.kokoroUrl, Date.now() + 60_000);
     }
   }
 
@@ -669,7 +1088,25 @@ function escapeXml(text) {
     .replace(/'/g, '&apos;');
 }
 
-function synthesizeEdgeOverTls({connectHost, hostHeader, pathWithQuery, text, voice}) {
+async function synthesizeEdgeOverTls({
+  connectHost,
+  hostHeader,
+  pathWithQuery,
+  text,
+  voice,
+  proxyUrl = '',
+  timeoutMs = 6000,
+}) {
+  let tunnelSocket = null;
+  const normalizedProxy = normalizeProxyUrl(proxyUrl);
+  if (normalizedProxy) {
+    try {
+      tunnelSocket = await openProxyTunnel(normalizedProxy, connectHost, 443, 2500);
+    } catch {
+      tunnelSocket = null;
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const wsKey = randomBytes(16).toString('base64');
     const muid = randomBytes(16).toString('hex').toUpperCase();
@@ -683,14 +1120,16 @@ function synthesizeEdgeOverTls({connectHost, hostHeader, pathWithQuery, text, vo
     let fragOpcode = 0;
     let fragParts = [];
 
-    const socket = tls.connect({host: connectHost, port: 443, servername: connectHost});
+    const socket = tunnelSocket
+      ? tls.connect({socket: tunnelSocket, servername: connectHost})
+      : tls.connect({host: connectHost, port: 443, servername: connectHost});
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
         socket.destroy();
         reject(new Error('Edge 语音流超时'));
       }
-    }, 11000);
+    }, timeoutMs);
 
     const finishOk = () => {
       if (settled) return;
@@ -849,7 +1288,7 @@ function synthesizeEdgeOverTls({connectHost, hostHeader, pathWithQuery, text, vo
   });
 }
 
-async function synthesizeEdgeBuiltIn(text, voice = 'zh-CN-XiaoxiaoNeural') {
+async function synthesizeEdgeBuiltIn(text, voice = 'zh-CN-XiaoxiaoNeural', proxyUrl = '') {
   const tryAt = async (unixSec) => {
     const token = generateSecMsGecV2Sync(unixSec);
     const connId = randomBytes(16).toString('hex');
@@ -868,7 +1307,7 @@ async function synthesizeEdgeBuiltIn(text, voice = 'zh-CN-XiaoxiaoNeural') {
     let last = {audio: null, serverDate: null, httpStatus: 0};
     for (const target of targets) {
       try {
-        const res = await synthesizeEdgeOverTls({...target, text, voice});
+        const res = await synthesizeEdgeOverTls({...target, text, voice, proxyUrl});
         if (res.audio) return res;
         last = res;
       } catch (err) {
@@ -900,21 +1339,28 @@ async function synthesizeWithCascade({text, cfg, reqOverrides = {}, skipCache = 
   const style = reqOverrides.stylePrompt || cfg.geminiStylePrompt || DEFAULT_GEMINI_STYLE;
   const apiKey = reqOverrides.geminiApiKey || cfg.geminiApiKey || '';
 
-  const cacheHash = computeCacheHash({
+  const primaryHash = computeCacheHash({
     text: clipped,
     voice,
     model,
     style,
     modeHint: apiKey ? 'gemini-cascade' : 'local-gpu-edge',
   });
+  const fallbackHash = computeCacheHash({
+    text: clipped,
+    voice: 'zh-CN-XiaoxiaoNeural',
+    model: 'edge-v2-fallback',
+    style: '',
+    modeHint: 'edge-fallback',
+  });
 
   if (!skipCache) {
-    const diskHit = readDiskCache(cacheHash);
+    const diskHit = readDiskCache(primaryHash);
     if (diskHit) return diskHit;
   }
 
-  if (inFlightSynth.has(cacheHash)) {
-    return inFlightSynth.get(cacheHash);
+  if (inFlightSynth.has(primaryHash)) {
+    return inFlightSynth.get(primaryHash);
   }
 
   const workPromise = (async () => {
@@ -931,7 +1377,7 @@ async function synthesizeWithCascade({text, cfg, reqOverrides = {}, skipCache = 
           primaryModel: model,
           proxyUrl: cfg.httpProxy,
         });
-        writeDiskCache(cacheHash, res.buffer, res.contentType);
+        writeDiskCache(primaryHash, res.buffer, res.contentType);
         return res;
       } catch (err) {
         geminiErr = err;
@@ -942,25 +1388,55 @@ async function synthesizeWithCascade({text, cfg, reqOverrides = {}, skipCache = 
     // Tier 2: Local 4060 GPU (GPT-SoVITS 9880 / Kokoro 8880)
     const gpuRes = await trySynthesizeLocalGpu({text: clipped, cfg, reqOverrides});
     if (gpuRes) {
-      writeDiskCache(cacheHash, gpuRes.buffer, gpuRes.contentType);
-      return gpuRes;
+      writeDiskCache(primaryHash, gpuRes.buffer, gpuRes.contentType);
+      return {
+        ...gpuRes,
+        geminiError: geminiErr?.message || '',
+      };
     }
 
     // Tier 3: Built-in Edge Neural v2 (Xiaoxiao) safety net
     if (cfg.enableEdgeFallback !== false) {
-      const edgeRes = await synthesizeEdgeBuiltIn(clipped, 'zh-CN-XiaoxiaoNeural');
-      writeDiskCache(cacheHash, edgeRes.buffer, edgeRes.contentType);
+      if (apiKey) {
+        if (!skipCache) {
+          const fbHit = readDiskCache(fallbackHash);
+          if (fbHit) {
+            return {
+              ...fbHit,
+              engine: 'edge-v2-fallback (cache)',
+              geminiError: geminiErr?.message || '',
+            };
+          }
+        }
+        const edgeRes = await synthesizeEdgeBuiltIn(
+          clipped,
+          'zh-CN-XiaoxiaoNeural',
+          cfg.httpProxy,
+        );
+        writeDiskCache(fallbackHash, edgeRes.buffer, edgeRes.contentType);
+        return {
+          ...edgeRes,
+          geminiError: geminiErr?.message || '',
+        };
+      }
+
+      const edgeRes = await synthesizeEdgeBuiltIn(
+        clipped,
+        'zh-CN-XiaoxiaoNeural',
+        cfg.httpProxy,
+      );
+      writeDiskCache(primaryHash, edgeRes.buffer, edgeRes.contentType);
       return edgeRes;
     }
 
     throw geminiErr || new Error('所有本地与代理语音引擎均未就绪');
   })();
 
-  inFlightSynth.set(cacheHash, workPromise);
+  inFlightSynth.set(primaryHash, workPromise);
   try {
     return await workPromise;
   } finally {
-    inFlightSynth.delete(cacheHash);
+    inFlightSynth.delete(primaryHash);
   }
 }
 
@@ -980,6 +1456,12 @@ function enqueueBackgroundPrefetch(texts, reqOverrides = {}) {
     prefetchQueuedKeys.add(key);
     prefetchQueue.push({key, text: clean, reqOverrides});
   }
+  if (prefetchQueue.length > 25) {
+    const dropped = prefetchQueue.splice(0, prefetchQueue.length - 20);
+    for (const item of dropped) {
+      prefetchQueuedKeys.delete(item.key);
+    }
+  }
   if (!prefetchRunning) {
     void drainPrefetchQueue();
   }
@@ -988,6 +1470,9 @@ function enqueueBackgroundPrefetch(texts, reqOverrides = {}) {
 async function drainPrefetchQueue() {
   prefetchRunning = true;
   while (prefetchQueue.length > 0) {
+    while (activeForegroundTts > 0) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
     const job = prefetchQueue.shift();
     if (!job) break;
     try {
@@ -1082,8 +1567,8 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
         </div>
         <div class="field">
           <label>本机网络代理地址（Clash / v2ray 端口，选填）</label>
-          <input name="httpProxy" placeholder="例如 http://127.0.0.1:7897 或 http://127.0.0.1:7890" value="${escapeHtml(cfg.httpProxy)}" />
-          <div class="hint">若电脑开了梯子，填入本地 HTTP 代理端口即可让电脑飞速直连 Google！</div>
+          <input name="httpProxy" placeholder="例如 http://127.0.0.1:7897 或 127.0.0.1:7890" value="${escapeHtml(cfg.httpProxy)}" />
+          <div class="hint">若电脑开了梯子，直接填 127.0.0.1:7890 或 http://127.0.0.1:7897 均可（会自动补全 http://）。</div>
         </div>
         <div class="field">
           <label>首选 Gemini 免费模型</label>
@@ -1198,11 +1683,21 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
           throw new Error(t);
         }
         const eng = res.headers.get('X-Qingyun-Engine') || 'ok';
+        const rawGeminiErr = res.headers.get('X-Qingyun-Gemini-Error') || '';
+        const geminiErr = rawGeminiErr ? decodeURIComponent(rawGeminiErr) : '';
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         new Audio(url).play();
-        msg.style.color = '#176B3A';
-        msg.textContent = '✅ 试听成功！当前发声引擎：' + eng;
+        if (eng.startsWith('gemini:')) {
+          msg.style.color = '#176B3A';
+          msg.textContent = '✅ 试听成功！当前发声引擎：' + eng + '（Gemini 直连已打通）';
+        } else if (geminiErr) {
+          msg.style.color = '#B45309';
+          msg.textContent = '⚠️ 已自动用备用音色出声（' + eng + '）｜Gemini 未生效原因：' + geminiErr;
+        } else {
+          msg.style.color = '#176B3A';
+          msg.textContent = '✅ 试听成功！当前发声引擎：' + eng;
+        }
       } catch (err) {
         msg.style.color = '#B91C1C';
         msg.textContent = '❌ 试听失败：' + err.message;
@@ -1281,6 +1776,8 @@ export function startPcServer(options = {}) {
           app: 'qingyun-pc-backend',
           name: cfg.pcName,
           geminiReady: Boolean(cfg.geminiApiKey),
+          proxyConfigured: Boolean(cfg.httpProxy),
+          lastGeminiError: lastGeminiErrorMessage,
           gpuReady: gpu.ready,
           gpuType: gpu.type,
           cacheCount: cacheStats.count,
@@ -1344,6 +1841,7 @@ export function startPcServer(options = {}) {
     }
 
     if (path === '/tts' || path === '/api/tts' || path === '/v1/audio/speech') {
+      activeForegroundTts += 1;
       try {
         let text = '';
         let reqOverrides = {};
@@ -1380,12 +1878,16 @@ export function startPcServer(options = {}) {
           skipCache,
         });
 
-        res.writeHead(200, {
+        const headers = {
           ...CORS_HEADERS,
           'Content-Type': result.contentType,
           'X-Qingyun-Engine': result.engine,
           'Cache-Control': 'public, max-age=3600',
-        });
+        };
+        if (result.geminiError) {
+          headers['X-Qingyun-Gemini-Error'] = encodeURIComponent(result.geminiError);
+        }
+        res.writeHead(200, headers);
         res.end(result.buffer);
       } catch (err) {
         res.writeHead(502, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
@@ -1394,6 +1896,8 @@ export function startPcServer(options = {}) {
             error: err instanceof Error ? err.message : '电脑端语音合成失败',
           }),
         );
+      } finally {
+        activeForegroundTts = Math.max(0, activeForegroundTts - 1);
       }
       return;
     }
