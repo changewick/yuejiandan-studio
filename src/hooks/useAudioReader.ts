@@ -467,6 +467,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
                   model: currentSettings.geminiDirect.model,
                   stylePrompt: currentSettings.geminiDirect.stylePrompt,
                 },
+                priority: role === 'prefetch' ? 'prefetch' : 'playback',
                 signal: controller.signal,
               })
             : await synthesizeGeminiDirect({

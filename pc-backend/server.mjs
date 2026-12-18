@@ -1,19 +1,19 @@
 /**
- * 清韵听书 — Windows 电脑全能语音后端 (Tailscale 永久 HTTPS + Gemini 代理预合成 + 4060 GPU + 晓晓兜底)
+ * 清韵听书 — Windows 电脑极速语音后端 (Tailscale 永久 HTTPS + Gemini 复用隧道加速 + 本机/4060 本地模型接口)
  *
  * 核心能力（100% 零 npm 依赖，Node 18/20/22/24 直接运行）：
- * 1. 可视化网页配置台 (http://127.0.0.1:8788)：直接在浏览器里填 Gemini Key、本机梯子代理端口、
- *    4060 GPT-SoVITS 路径和 Tailscale HTTPS 网址，自动保存到本机 config.json（绝不上传云端）。
- * 2. 零依赖 HTTP CONNECT 代理隧道：自动支持 Clash / v2ray 等本机代理 (如 http://127.0.0.1:7897 / 7890)
- *    直连 Google Gemini TTS，手机无需翻墙也能飞速听 Gemini。
- * 3. 硬盘永久音频缓存 (pc-backend/cache/) + 后台整篇预合成队列 (POST /prefetch)：
- *    你听第 1 段时，电脑在后台把后面几十段提前合成存入硬盘，手机切段毫秒秒开、零等待！
- * 4. 三级无感自动接力：
- *    Gemini 3.8 Flash-Lite (多模型 429 自动轮换) ➔ 本地 4060 GPT-SoVITS / Kokoro ➔ 内置 Edge 晓晓兜底。
+ * 1. 可视化网页配置台 (http://127.0.0.1:8788)：直接在浏览器里填 Gemini Key、本机代理端口、
+ *    引擎策略（Gemini 优先 / 仅 Gemini / 仅本地模型）、本机或 4060 电脑 GPT-SoVITS 接口地址。
+ * 2. 零依赖 HTTP CONNECT 代理隧道 + TLS 长连接复用：自动支持 Clash / v2ray 等本机代理，
+ *    连续朗读免重复握手，省去每段 0.6~1.5 秒建连延迟。
+ * 3. 硬盘永久音频缓存 (pc-backend/cache/) + 双路并发后台预合成队列 (POST /prefetch)：
+ *    听第 1 段时，电脑在后台把后续段落提前合成存入硬盘，手机切段毫秒秒开；遇 429 自动降速保护。
+ * 4. 纯净两级接力（已彻底移除晓晓/Edge 兜底）：
+ *    Gemini 3.8 Flash-Lite (多模型 429 自动轮换与重试) ➔ 本机 / 4060 电脑 GPT-SoVITS（按顺序自动尝试）。
  */
 
 import {exec} from 'node:child_process';
-import {createHash, randomBytes} from 'node:crypto';
+import {createHash} from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -32,6 +32,8 @@ import tls from 'node:tls';
 import {fileURLToPath} from 'node:url';
 import {renderQrSvg} from './qr.mjs';
 
+export const BACKEND_VERSION = '2026.12.18-v3';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = join(__dirname, 'config.json');
 const CACHE_DIR = join(__dirname, 'cache');
@@ -41,57 +43,33 @@ const APP_URL = 'https://changewick.github.io/yuejiandan-studio/';
 const GEMINI_API_HOST = 'generativelanguage.googleapis.com';
 const DEFAULT_GEMINI_STYLE = '年轻温柔、自然松弛的现代中文女声，语速适中，避免播音腔';
 
-const CHROMIUM_FULL_VERSION = '143.0.3650.75';
-const CHROMIUM_MAJOR = '143';
-const SEC_MS_GEC_VERSION = `2-${CHROMIUM_FULL_VERSION}`;
-const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
-const WINDOWS_FILE_TIME_EPOCH = 11644473600n;
-const OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
-const DRM_PREFIX_BUF = Buffer.from(
-  'Copyright (C) Microsoft Corporation. All rights reserved.',
-  'ascii',
-);
-
-const CS64_COEFFICIENTS = [
-  [0xe82e91b1, 0xb32700d0],
-  [0x44de24c6, 0x88dff51d],
-  [0x3beb65bc, 0x29514038],
-  [0xc89c5933, 0xb328cbdf],
-  [0x8d1ec211, 0xd405b4d5],
-  [0x314ef5d5, 0x26e55f3c],
-  [0xe92491b1, 0x607801c6],
-  [0xf0a5b9d5, 0x82b2c1fb],
-  [0x06064cf3, 0xfa51a3da],
-  [0xda79fa60, 0x207cc464],
-  [0xbed20560, 0x3c3c74f3],
-  [0x89f9c9f8, 0xd2d14b61],
-  [0x35fa38c6, 0xbb04a2c1],
-  [0xcb49e3c6, 0xc5626167],
-];
-
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Gemini-Api-Key',
-  'Access-Control-Expose-Headers': 'X-Qingyun-Engine, X-Qingyun-Gemini-Error',
+  'Access-Control-Expose-Headers':
+    'X-Qingyun-Engine, X-Qingyun-Gemini-Error, X-Qingyun-Latency-Ms, X-Qingyun-Backend-Version',
   'Access-Control-Max-Age': '86400',
 };
+
+const VALID_ENGINE_MODES = new Set(['gemini-first', 'gemini-only', 'local-only']);
 
 const DEFAULT_CONFIG = {
   pcName: hostname() || '我的Windows电脑',
   tailscaleUrl: '',
+  engineMode: 'gemini-first', // 'gemini-first' | 'gemini-only' | 'local-only'
   geminiApiKey: '',
   geminiModel: 'gemini-3.8-flash-lite-tts',
   geminiVoice: 'Leda',
   geminiStylePrompt: DEFAULT_GEMINI_STYLE,
   httpProxy: '', // e.g. http://127.0.0.1:7897 or 127.0.0.1:7890
   gptSovitsUrl: 'http://127.0.0.1:9880/tts',
+  gptSovitsUrls: '', // 可填多个地址（逗号或换行分隔），如本机 + 4060 电脑 http://192.168.1.x:9880/tts
   gptSovitsRefAudioPath: '',
   gptSovitsPromptText: '',
   gptSovitsPromptLang: 'zh',
   gptSovitsTextLang: 'zh',
   kokoroUrl: 'http://127.0.0.1:8880/v1/audio/speech',
-  enableEdgeFallback: true,
 };
 
 let detectedTailscaleUrl = '';
@@ -100,13 +78,21 @@ const inFlightSynth = new Map(); // cacheHash -> Promise
 const localGpuSkipUntil = new Map(); // url -> epoch ms (60s negative cache)
 let cachedGpuStatus = {value: null, expiresAt: 0};
 let lastGeminiErrorMessage = '';
+let lastSynthLatencyMs = 0;
+let lastSynthEngine = '';
+let geminiRateLimitedUntil = 0;
 let activeForegroundTts = 0;
 
 // Background whole-article prefetch queue
 const prefetchQueue = [];
 const prefetchQueuedKeys = new Set();
-let prefetchRunning = false;
+let prefetchActiveWorkers = 0;
 let prefetchCompletedCount = 0;
+
+export function normalizeEngineMode(raw) {
+  const mode = String(raw || '').trim().toLowerCase();
+  return VALID_ENGINE_MODES.has(mode) ? mode : 'gemini-first';
+}
 
 export function normalizeProxyUrl(raw) {
   const trimmed = String(raw || '').trim();
@@ -138,6 +124,48 @@ export function normalizeProxyUrl(raw) {
   }
 }
 
+export function normalizeLocalTtsEndpoint(raw, defaultPath = '/tts') {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (/^:?\d{2,5}$/.test(candidate)) {
+    candidate = `http://127.0.0.1:${candidate.replace(/^:/, '')}`;
+  } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    candidate = `http://${candidate}`;
+  }
+  try {
+    const u = new URL(candidate);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
+      return '';
+    }
+    if (!u.pathname || u.pathname === '/') {
+      u.pathname = defaultPath;
+    }
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function parseLocalGptSovitsUrls(cfg = {}) {
+  const rawMulti = String(cfg.gptSovitsUrls || '').trim();
+  const rawList = rawMulti
+    ? rawMulti.split(/[\r\n,，;；]+/)
+    : cfg.gptSovitsUrl
+      ? [String(cfg.gptSovitsUrl)]
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const normalized = normalizeLocalTtsEndpoint(item, '/tts');
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
 function ensureCacheDir() {
   if (!existsSync(CACHE_DIR)) {
     mkdirSync(CACHE_DIR, {recursive: true});
@@ -151,6 +179,7 @@ export function loadConfig() {
   try {
     const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8'));
     const merged = {...DEFAULT_CONFIG, ...parsed};
+    merged.engineMode = normalizeEngineMode(merged.engineMode);
     if (typeof merged.httpProxy === 'string') {
       merged.httpProxy = normalizeProxyUrl(merged.httpProxy);
     }
@@ -163,6 +192,7 @@ export function loadConfig() {
 function saveConfig(patch) {
   const current = loadConfig();
   const next = {...current, ...patch};
+  next.engineMode = normalizeEngineMode(next.engineMode);
   if (typeof next.tailscaleUrl === 'string') {
     next.tailscaleUrl = next.tailscaleUrl.trim().replace(/\/+$/, '');
   }
@@ -172,11 +202,20 @@ function saveConfig(patch) {
   if (typeof next.geminiApiKey === 'string') {
     next.geminiApiKey = next.geminiApiKey.trim();
   }
+  if (typeof next.gptSovitsUrls === 'string') {
+    next.gptSovitsUrls = next.gptSovitsUrls.trim();
+    const parsedList = parseLocalGptSovitsUrls({gptSovitsUrls: next.gptSovitsUrls});
+    if (parsedList.length > 0) {
+      next.gptSovitsUrl = parsedList[0];
+    }
+  }
   writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf-8');
   geminiCooldownUntil.clear();
   localGpuSkipUntil.clear();
   cachedGpuStatus = {value: null, expiresAt: 0};
   lastGeminiErrorMessage = '';
+  geminiRateLimitedUntil = 0;
+  clearProxyTunnelPool();
   return next;
 }
 
@@ -422,15 +461,109 @@ export function decodeChunkedBuffer(rawBuf) {
   return {done: false, buffer: Buffer.concat(out)};
 }
 
-async function httpsRequestOverTunnel({
-  u,
-  method,
-  reqHeaders,
-  bodyBuf,
-  timeoutMs,
-  proxyUrl,
-  tlsOptions,
-}) {
+const directHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 6,
+  keepAliveMsecs: 30000,
+});
+
+const proxyTunnelPool = new Map(); // key -> Array<{tlsSocket, tunnelSocket, expiresAt, onIdleClose}>
+const MAX_POOLED_TUNNELS_PER_KEY = 3;
+const POOLED_TUNNEL_TTL_MS = 45_000;
+
+function destroyTunnelEntry(entry) {
+  if (!entry) return;
+  try {
+    if (entry.tlsSocket && !entry.tlsSocket.destroyed) entry.tlsSocket.destroy();
+  } catch {
+    // ignore
+  }
+  try {
+    if (entry.tunnelSocket && !entry.tunnelSocket.destroyed) entry.tunnelSocket.destroy();
+  } catch {
+    // ignore
+  }
+}
+
+export function clearProxyTunnelPool() {
+  for (const list of proxyTunnelPool.values()) {
+    for (const entry of list) {
+      destroyTunnelEntry(entry);
+    }
+  }
+  proxyTunnelPool.clear();
+}
+
+function acquirePooledTunnel(poolKey) {
+  const list = proxyTunnelPool.get(poolKey);
+  if (!list || list.length === 0) return null;
+  const now = Date.now();
+  while (list.length > 0) {
+    const entry = list.pop();
+    if (!entry) continue;
+    if (entry.onIdleClose) {
+      entry.tlsSocket.off('close', entry.onIdleClose);
+      entry.tlsSocket.off('error', entry.onIdleClose);
+      entry.tunnelSocket.off('close', entry.onIdleClose);
+      entry.tunnelSocket.off('error', entry.onIdleClose);
+      entry.onIdleClose = null;
+    }
+    if (
+      entry.expiresAt > now &&
+      !entry.tlsSocket.destroyed &&
+      !entry.tunnelSocket.destroyed &&
+      entry.tlsSocket.writable &&
+      entry.tlsSocket.readable
+    ) {
+      return entry;
+    }
+    destroyTunnelEntry(entry);
+  }
+  return null;
+}
+
+function releasePooledTunnel(poolKey, entry) {
+  if (
+    !entry ||
+    !entry.tlsSocket ||
+    !entry.tunnelSocket ||
+    entry.tlsSocket.destroyed ||
+    entry.tunnelSocket.destroyed ||
+    !entry.tlsSocket.writable ||
+    !entry.tlsSocket.readable
+  ) {
+    destroyTunnelEntry(entry);
+    return;
+  }
+
+  let list = proxyTunnelPool.get(poolKey);
+  if (!list) {
+    list = [];
+    proxyTunnelPool.set(poolKey, list);
+  }
+  if (list.length >= MAX_POOLED_TUNNELS_PER_KEY) {
+    destroyTunnelEntry(entry);
+    return;
+  }
+
+  entry.expiresAt = Date.now() + POOLED_TUNNEL_TTL_MS;
+  const onIdleClose = () => {
+    const current = proxyTunnelPool.get(poolKey);
+    if (current) {
+      const idx = current.indexOf(entry);
+      if (idx !== -1) current.splice(idx, 1);
+    }
+    destroyTunnelEntry(entry);
+  };
+  entry.onIdleClose = onIdleClose;
+  entry.tlsSocket.once('close', onIdleClose);
+  entry.tlsSocket.once('error', onIdleClose);
+  entry.tunnelSocket.once('close', onIdleClose);
+  entry.tunnelSocket.once('error', onIdleClose);
+  list.push(entry);
+}
+
+async function openFreshTlsOverProxy({u, proxyUrl, timeoutMs, tlsOptions}) {
   const startedAt = Date.now();
   const tunnelSocket = await openProxyTunnel(
     proxyUrl,
@@ -447,46 +580,87 @@ async function httpsRequestOverTunnel({
       ...(tlsOptions || {}),
     };
     const tlsSocket = tls.connect(connectOpts);
+    let settled = false;
 
+    const cleanup = () => {
+      clearTimeout(timer);
+      tlsSocket.off('secureConnect', onSecure);
+      tlsSocket.off('error', onErr);
+      tunnelSocket.off('error', onErr);
+    };
+
+    const onSecure = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({tlsSocket, tunnelSocket, expiresAt: 0, onIdleClose: null});
+    };
+
+    const onErr = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      destroyTunnelEntry({tlsSocket, tunnelSocket});
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      onErr(new Error('代理 TLS 握手超时'));
+    }, remainingMs);
+
+    tlsSocket.once('secureConnect', onSecure);
+    tlsSocket.once('error', onErr);
+    tunnelSocket.once('error', onErr);
+  });
+}
+
+function sendHttpOverTlsEntry({entry, poolKey, u, method, reqHeaders, bodyBuf, timeoutMs, reused}) {
+  const {tlsSocket, tunnelSocket} = entry;
+
+  return new Promise((resolve, reject) => {
     let settled = false;
     let headersParsed = false;
     let status = 0;
     let parsedHeaders = {};
     let recvBuf = Buffer.alloc(0);
 
-    const cleanup = () => {
+    const detach = () => {
       clearTimeout(overallTimer);
+      tlsSocket.off('data', onData);
+      tlsSocket.off('end', onEnd);
+      tlsSocket.off('error', onErr);
+      tunnelSocket.off('error', onErr);
     };
 
-    const finishOk = (buffer) => {
+    const finishOk = (buffer, canKeepAlive) => {
       if (settled) return;
       settled = true;
-      cleanup();
-      try {
-        tlsSocket.end();
-      } catch {
-        // ignore
+      detach();
+      const connHeader = String(parsedHeaders['connection'] || '').toLowerCase();
+      if (canKeepAlive && !connHeader.includes('close')) {
+        releasePooledTunnel(poolKey, entry);
+      } else {
+        destroyTunnelEntry(entry);
       }
-      resolve({status, headers: parsedHeaders, buffer});
+      resolve({status, headers: parsedHeaders, buffer, reusedTunnel: reused});
     };
 
     const finishErr = (err) => {
       if (settled) return;
       settled = true;
-      cleanup();
-      if (!tlsSocket.destroyed) tlsSocket.destroy();
-      if (!tunnelSocket.destroyed) tunnelSocket.destroy();
+      detach();
+      destroyTunnelEntry(entry);
       reject(err);
     };
 
     const overallTimer = setTimeout(() => {
       finishErr(new Error('请求超时'));
-    }, remainingMs);
+    }, timeoutMs);
 
     const headerLines = [
       `${method} ${u.pathname}${u.search} HTTP/1.1`,
       `Host: ${u.port ? `${u.hostname}:${u.port}` : u.hostname}`,
-      'Connection: close',
+      'Connection: keep-alive',
       'Accept-Encoding: identity',
     ];
     if (bodyBuf) {
@@ -499,14 +673,7 @@ async function httpsRequestOverTunnel({
       headerLines.push(`${k}: ${v}`);
     }
 
-    tlsSocket.once('secureConnect', () => {
-      tlsSocket.write(Buffer.from(`${headerLines.join('\r\n')}\r\n\r\n`, 'latin1'));
-      if (bodyBuf && bodyBuf.length > 0) {
-        tlsSocket.write(bodyBuf);
-      }
-    });
-
-    tlsSocket.on('data', (chunk) => {
+    const onData = (chunk) => {
       if (settled) return;
       recvBuf = Buffer.concat([recvBuf, chunk]);
 
@@ -533,7 +700,7 @@ async function httpsRequestOverTunnel({
       if (te.includes('chunked')) {
         const decoded = decodeChunkedBuffer(recvBuf);
         if (decoded.done) {
-          finishOk(decoded.buffer);
+          finishOk(decoded.buffer, true);
         }
         return;
       }
@@ -542,12 +709,13 @@ async function httpsRequestOverTunnel({
       if (clRaw !== undefined && Number.isFinite(Number(clRaw))) {
         const expectedLen = Math.max(0, Number(clRaw));
         if (recvBuf.length >= expectedLen) {
-          finishOk(Buffer.from(recvBuf.subarray(0, expectedLen)));
+          const cleanBoundary = recvBuf.length === expectedLen;
+          finishOk(Buffer.from(recvBuf.subarray(0, expectedLen)), cleanBoundary);
         }
       }
-    });
+    };
 
-    tlsSocket.on('end', () => {
+    const onEnd = () => {
       if (settled) return;
       if (!headersParsed) {
         finishErr(new Error('代理响应不完整'));
@@ -555,14 +723,72 @@ async function httpsRequestOverTunnel({
       }
       const te = String(parsedHeaders['transfer-encoding'] || '').toLowerCase();
       if (te.includes('chunked')) {
-        finishOk(decodeChunkedBuffer(recvBuf).buffer);
+        finishOk(decodeChunkedBuffer(recvBuf).buffer, false);
       } else {
-        finishOk(recvBuf);
+        finishOk(recvBuf, false);
       }
-    });
+    };
 
-    tlsSocket.on('error', finishErr);
-    tunnelSocket.on('error', finishErr);
+    const onErr = (err) => {
+      finishErr(err);
+    };
+
+    tlsSocket.on('data', onData);
+    tlsSocket.on('end', onEnd);
+    tlsSocket.on('error', onErr);
+    tunnelSocket.on('error', onErr);
+
+    try {
+      tlsSocket.write(Buffer.from(`${headerLines.join('\r\n')}\r\n\r\n`, 'latin1'));
+      if (bodyBuf && bodyBuf.length > 0) {
+        tlsSocket.write(bodyBuf);
+      }
+    } catch (err) {
+      finishErr(err);
+    }
+  });
+}
+
+async function httpsRequestOverTunnel({
+  u,
+  method,
+  reqHeaders,
+  bodyBuf,
+  timeoutMs,
+  proxyUrl,
+  tlsOptions,
+}) {
+  const poolKey = `${proxyUrl}|${u.hostname}:${Number(u.port) || 443}`;
+  const pooled = acquirePooledTunnel(poolKey);
+  if (pooled) {
+    try {
+      return await sendHttpOverTlsEntry({
+        entry: pooled,
+        poolKey,
+        u,
+        method,
+        reqHeaders,
+        bodyBuf,
+        timeoutMs,
+        reused: true,
+      });
+    } catch {
+      // Stale keep-alive socket; transparently fall back to a fresh tunnel
+    }
+  }
+
+  const startedAt = Date.now();
+  const fresh = await openFreshTlsOverProxy({u, proxyUrl, timeoutMs, tlsOptions});
+  const remainingMs = Math.max(500, timeoutMs - (Date.now() - startedAt));
+  return sendHttpOverTlsEntry({
+    entry: fresh,
+    poolKey,
+    u,
+    method,
+    reqHeaders,
+    bodyBuf,
+    timeoutMs: remainingMs,
+    reused: false,
   });
 }
 
@@ -618,6 +844,7 @@ export async function httpRequestBuffer(
       {
         method,
         headers: reqHeaders,
+        ...(u.protocol === 'https:' && !tlsOptions ? {agent: directHttpsAgent} : {}),
         ...(tlsOptions && u.protocol === 'https:' ? tlsOptions : {}),
       },
       (res) => {
@@ -631,6 +858,7 @@ export async function httpRequestBuffer(
             status: res.statusCode || 0,
             headers: res.headers,
             buffer: Buffer.concat(chunks),
+            reusedTunnel: false,
           });
         });
         res.on('error', (err) => {
@@ -720,8 +948,10 @@ export async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryM
   );
   const models = getGeminiModelOrder(primaryModel);
   let lastError = null;
+  let allRateLimited = true;
+  let hadNetworkFailure = false;
 
-  for (const model of models) {
+  const tryOneModel = async (model) => {
     const is38 = model.includes('3.8');
     const partPayload = is38
       ? {
@@ -746,70 +976,117 @@ export async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryM
     });
 
     const url = `https://${GEMINI_API_HOST}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const t0 = Date.now();
+    const res = await httpRequestBuffer(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body,
+      timeoutMs: 12000,
+      proxyUrl: effectiveProxy,
+    });
+    const elapsedMs = Date.now() - t0;
 
-    try {
-      const res = await httpRequestBuffer(url, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body,
-        timeoutMs: 10000,
-        proxyUrl: effectiveProxy,
-      });
+    const data = JSON.parse(res.buffer.toString('utf-8') || '{}');
+    if (res.status === 429) {
+      geminiCooldownUntil.set(model, Date.now() + 62_000);
+      geminiRateLimitedUntil = Date.now() + 62_000;
+      return {ok: false, rateLimited: true, error: new Error(`Gemini ${model} 触发 429 限速`)};
+    }
+    if (res.status === 404 || res.status === 400) {
+      geminiCooldownUntil.set(model, Date.now() + 300_000);
+      return {ok: false, rateLimited: false, error: new Error(data?.error?.message || `HTTP ${res.status}`)};
+    }
+    if (res.status < 200 || res.status >= 300) {
+      if (res.status === 401 || res.status === 403) {
+        const authErr = new Error('Gemini API Key 无效或无权限');
+        authErr.fatal = true;
+        return {ok: false, rateLimited: false, error: authErr};
+      }
+      return {ok: false, rateLimited: false, error: new Error(data?.error?.message || `HTTP ${res.status}`)};
+    }
 
-      const data = JSON.parse(res.buffer.toString('utf-8') || '{}');
-      if (res.status === 429) {
-        geminiCooldownUntil.set(model, Date.now() + 62_000);
-        lastError = new Error(`Gemini ${model} 触发 429 限速`);
-        continue;
-      }
-      if (res.status === 404 || res.status === 400) {
-        geminiCooldownUntil.set(model, Date.now() + 300_000);
-        lastError = new Error(data?.error?.message || `HTTP ${res.status}`);
-        continue;
-      }
-      if (res.status < 200 || res.status >= 300) {
-        lastError = new Error(data?.error?.message || `HTTP ${res.status}`);
-        if (res.status === 401 || res.status === 403) {
-          throw new Error('Gemini API Key 无效或无权限');
-        }
-        continue;
-      }
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const audioPart = parts.find((p) => p?.inlineData?.data);
+    if (!audioPart?.inlineData?.data) {
+      return {ok: false, rateLimited: false, error: new Error('Gemini 未返回音频数据')};
+    }
 
-      const parts = data?.candidates?.[0]?.content?.parts || [];
-      const audioPart = parts.find((p) => p?.inlineData?.data);
-      if (!audioPart?.inlineData?.data) {
-        lastError = new Error('Gemini 未返回音频数据');
-        continue;
-      }
+    const rawBytes = Buffer.from(audioPart.inlineData.data, 'base64');
+    const mime = String(audioPart.inlineData.mimeType || '').toLowerCase();
+    const isRiff =
+      rawBytes.length >= 12 &&
+      rawBytes.toString('ascii', 0, 4) === 'RIFF' &&
+      rawBytes.toString('ascii', 8, 12) === 'WAVE';
 
-      const rawBytes = Buffer.from(audioPart.inlineData.data, 'base64');
-      const mime = String(audioPart.inlineData.mimeType || '').toLowerCase();
-      const isRiff =
-        rawBytes.length >= 12 &&
-        rawBytes.toString('ascii', 0, 4) === 'RIFF' &&
-        rawBytes.toString('ascii', 8, 12) === 'WAVE';
-
-      lastGeminiErrorMessage = '';
-      if (isRiff) {
-        return {buffer: rawBytes, contentType: 'audio/wav', engine: `gemini:${model}`};
-      }
-      if (mime.includes('mpeg') || mime.includes('mp3')) {
-        return {buffer: rawBytes, contentType: 'audio/mpeg', engine: `gemini:${model}`};
-      }
-
+    let finalBuffer = rawBytes;
+    let contentType = 'audio/wav';
+    if (isRiff) {
+      contentType = 'audio/wav';
+    } else if (mime.includes('mpeg') || mime.includes('mp3')) {
+      contentType = 'audio/mpeg';
+    } else {
       const rateMatch = mime.match(/rate=(\d+)/);
       const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-      const wavBuf = pcm16ToWavBuffer(rawBytes, sampleRate);
-      return {buffer: wavBuf, contentType: 'audio/wav', engine: `gemini:${model}`};
+      finalBuffer = pcm16ToWavBuffer(rawBytes, sampleRate);
+      contentType = 'audio/wav';
+    }
+
+    lastGeminiErrorMessage = '';
+    const routeTag = effectiveProxy
+      ? res.reusedTunnel
+        ? '代理·复用连接'
+        : '代理·新建连接'
+      : '直连';
+    console.log(
+      `[Gemini] ${text.length}字 | ${elapsedMs}ms | ${model} | ${routeTag} | ${(finalBuffer.length / 1024).toFixed(0)}KB`,
+    );
+    return {
+      ok: true,
+      result: {
+        buffer: finalBuffer,
+        contentType,
+        engine: `gemini:${model}`,
+        latencyMs: elapsedMs,
+      },
+    };
+  };
+
+  for (const model of models) {
+    try {
+      const attempt = await tryOneModel(model);
+      if (attempt.ok) return attempt.result;
+      lastError = attempt.error;
+      if (attempt.error?.fatal) {
+        lastGeminiErrorMessage = String(attempt.error.message).slice(0, 140);
+        throw attempt.error;
+      }
+      if (!attempt.rateLimited) {
+        allRateLimited = false;
+      }
     } catch (err) {
       lastError = err;
+      allRateLimited = false;
       if (String(err?.message || '').includes('无效或无权限')) {
         lastGeminiErrorMessage = String(err.message).slice(0, 140);
         throw err;
       }
       if (isNetworkOrProxyError(err)) {
+        hadNetworkFailure = true;
         break;
       }
+    }
+  }
+
+  // If every model hit 429 in one pass, wait briefly once and retry the primary model
+  if (allRateLimited && !hadNetworkFailure && models.length > 0) {
+    console.log('[Gemini] 全部免费模型短时限流 (429)，等待 2.5 秒自动重试一次…');
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      const retry = await tryOneModel(models[0]);
+      if (retry.ok) return retry.result;
+      lastError = retry.error;
+    } catch (err) {
+      lastError = err;
     }
   }
 
@@ -818,7 +1095,7 @@ export async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryM
 }
 
 // ============================================================================
-// Tier 2: Local 4060 GPU Bridge (GPT-SoVITS 9880 / Kokoro 8880)
+// Tier 2: Local / 4060 PC GPU Bridge (Multi-Endpoint GPT-SoVITS 9880 + Kokoro)
 // ============================================================================
 
 export function resetLocalGpuProbeCache() {
@@ -826,7 +1103,12 @@ export function resetLocalGpuProbeCache() {
   cachedGpuStatus = {value: null, expiresAt: 0};
 }
 
-export function isLocalPortReachable(urlStr, timeoutMs = 350) {
+function isLoopbackHost(hostnameStr) {
+  const h = String(hostnameStr || '').toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+export function isLocalPortReachable(urlStr, timeoutMs = undefined) {
   return new Promise((resolve) => {
     let u;
     try {
@@ -836,6 +1118,7 @@ export function isLocalPortReachable(urlStr, timeoutMs = 350) {
       return;
     }
 
+    const effectiveTimeout = timeoutMs ?? (isLoopbackHost(u.hostname) ? 350 : 650);
     const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
     let settled = false;
     const sock = net.connect({host: u.hostname, port});
@@ -845,7 +1128,7 @@ export function isLocalPortReachable(urlStr, timeoutMs = 350) {
       settled = true;
       sock.destroy();
       resolve(false);
-    }, timeoutMs);
+    }, effectiveTimeout);
 
     sock.once('connect', () => {
       clearTimeout(timer);
@@ -870,7 +1153,7 @@ async function shouldTryLocalUrl(urlStr) {
   if ((localGpuSkipUntil.get(urlStr) || 0) > Date.now()) {
     return false;
   }
-  const open = await isLocalPortReachable(urlStr, 350);
+  const open = await isLocalPortReachable(urlStr);
   if (!open) {
     localGpuSkipUntil.set(urlStr, Date.now() + 60_000);
     return false;
@@ -883,19 +1166,23 @@ async function detectLocalGpuStatus(cfg, forceRefresh = false) {
     return cachedGpuStatus.value;
   }
 
-  const checkGpt = async () => {
-    if (!cfg.gptSovitsUrl) return null;
-    try {
-      const open = await isLocalPortReachable(cfg.gptSovitsUrl, 350);
-      if (!open) {
-        localGpuSkipUntil.set(cfg.gptSovitsUrl, Date.now() + 60_000);
-        return null;
+  const gptUrls = parseLocalGptSovitsUrls(cfg);
+  const checkGptList = async () => {
+    for (const gptUrl of gptUrls) {
+      try {
+        const open = await isLocalPortReachable(gptUrl);
+        if (!open) {
+          localGpuSkipUntil.set(gptUrl, Date.now() + 60_000);
+          continue;
+        }
+        const u = new URL(gptUrl);
+        const r = await httpRequestBuffer(`${u.origin}/`, {method: 'GET', timeoutMs: 700});
+        if (r.status > 0 && r.status < 500) {
+          return {ready: true, type: 'gpt-sovits', endpoint: u.host};
+        }
+      } catch {
+        // try next endpoint
       }
-      const u = new URL(cfg.gptSovitsUrl);
-      const r = await httpRequestBuffer(`${u.origin}/`, {method: 'GET', timeoutMs: 450});
-      if (r.status > 0 && r.status < 500) return {ready: true, type: 'gpt-sovits'};
-    } catch {
-      // ignore
     }
     return null;
   };
@@ -903,29 +1190,33 @@ async function detectLocalGpuStatus(cfg, forceRefresh = false) {
   const checkKokoro = async () => {
     if (!cfg.kokoroUrl) return null;
     try {
-      const open = await isLocalPortReachable(cfg.kokoroUrl, 350);
+      const open = await isLocalPortReachable(cfg.kokoroUrl);
       if (!open) {
         localGpuSkipUntil.set(cfg.kokoroUrl, Date.now() + 60_000);
         return null;
       }
       const kokoroHealth = cfg.kokoroUrl.replace(/\/v1\/audio\/speech.*$/i, '/health');
-      const r = await httpRequestBuffer(kokoroHealth, {method: 'GET', timeoutMs: 450});
-      if (r.status >= 200 && r.status < 300) return {ready: true, type: 'kokoro'};
+      const r = await httpRequestBuffer(kokoroHealth, {method: 'GET', timeoutMs: 550});
+      if (r.status >= 200 && r.status < 300) {
+        return {ready: true, type: 'kokoro', endpoint: new URL(cfg.kokoroUrl).host};
+      }
     } catch {
       // ignore
     }
     return null;
   };
 
-  const [gptRes, kokoroRes] = await Promise.all([checkGpt(), checkKokoro()]);
-  const result = gptRes || kokoroRes || {ready: false, type: null};
+  const [gptRes, kokoroRes] = await Promise.all([checkGptList(), checkKokoro()]);
+  const result = gptRes || kokoroRes || {ready: false, type: null, endpoint: ''};
   cachedGpuStatus = {value: result, expiresAt: Date.now() + 15_000};
   return result;
 }
 
 export async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
-  const gptUrl = cfg.gptSovitsUrl;
-  if (gptUrl && (await shouldTryLocalUrl(gptUrl))) {
+  const gptUrls = parseLocalGptSovitsUrls(cfg);
+  for (const gptUrl of gptUrls) {
+    if (!(await shouldTryLocalUrl(gptUrl))) continue;
+    const t0 = Date.now();
     try {
       const payload = {
         text,
@@ -940,13 +1231,19 @@ export async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload),
-        timeoutMs: 12000,
+        timeoutMs: 15000,
       });
       if (res.status >= 200 && res.status < 300 && res.buffer.length > 100) {
+        const elapsedMs = Date.now() - t0;
+        const hostLabel = new URL(gptUrl).host;
+        console.log(
+          `[本地GPU] ${text.length}字 | ${elapsedMs}ms | gpt-sovits (${hostLabel}) | ${(res.buffer.length / 1024).toFixed(0)}KB`,
+        );
         return {
           buffer: res.buffer,
           contentType: res.headers['content-type'] || 'audio/wav',
-          engine: 'gpt-sovits-gpu',
+          engine: `gpt-sovits:${hostLabel}`,
+          latencyMs: elapsedMs,
         };
       }
     } catch {
@@ -955,6 +1252,7 @@ export async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
   }
 
   if (cfg.kokoroUrl && (await shouldTryLocalUrl(cfg.kokoroUrl))) {
+    const t0 = Date.now();
     try {
       const res = await httpRequestBuffer(cfg.kokoroUrl, {
         method: 'POST',
@@ -968,10 +1266,15 @@ export async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
         timeoutMs: 10000,
       });
       if (res.status >= 200 && res.status < 300 && res.buffer.length > 100) {
+        const elapsedMs = Date.now() - t0;
+        console.log(
+          `[本地GPU] ${text.length}字 | ${elapsedMs}ms | kokoro | ${(res.buffer.length / 1024).toFixed(0)}KB`,
+        );
         return {
           buffer: res.buffer,
           contentType: res.headers['content-type'] || 'audio/mpeg',
           engine: 'kokoro-gpu',
+          latencyMs: elapsedMs,
         };
       }
     } catch {
@@ -983,380 +1286,46 @@ export async function trySynthesizeLocalGpu({text, cfg, reqOverrides = {}}) {
 }
 
 // ============================================================================
-// Tier 3: Built-in Edge Neural TTS v2 (Sec-MS-GEC v2) Safety-Net Fallback
+// Pure 2-Tier Synthesis Cascade (Gemini <-> Local/4060 GPU, ZERO Edge Fallback)
 // ============================================================================
 
-const mul = Math.imul;
-const rol16 = (x) => ((x << 16) | (x >>> 16)) >>> 0;
-
-function cs64Digest(dataBuf, shaBuf) {
-  const keyA = (shaBuf.readUInt32LE(0) | 1) >>> 0;
-  const keyB = (shaBuf.readUInt32LE(4) | 1) >>> 0;
-  const factors = [mul(keyA, 0x82893933) >>> 0, mul(keyB, 0x82893933) >>> 0];
-  const terms = CS64_COEFFICIENTS.map(([c], i) => mul(c, factors[i % 2]) >>> 0);
-  const offsets = CS64_COEFFICIENTS.map(([, o]) => o >>> 0);
-
-  const padded = Buffer.alloc(Math.ceil((dataBuf.length + 1) / 8) * 8);
-  padded.set(dataBuf, 1);
-
-  for (let i = 0; i < padded.length / 4; i++) {
-    const word = padded.readUInt32LE(i * 4);
-    let term = mul(word, i % 2 === 0 ? keyA : keyB);
-    let offset = mul(rol16(word), i % 2 === 0 ? 0xef0569fb : 0xc31713db);
-    if (i === 0) {
-      term = (term + mul(0xf2f90b1a, factors[0])) >>> 0;
-      offset = (offset + 0x0b1a0000) >>> 0;
-    }
-    terms.push(term >>> 0);
-    offsets.push(offset >>> 0);
-  }
-
-  let swapAcc = 0;
-  let swapLast = 0;
-  let state = 0;
-  let acc = 0;
-
-  for (let i = 0; i < terms.length; i += 2) {
-    const x = terms[i];
-    const y = terms[i + 1];
-    let t = rol16((offsets[i] + x) >>> 0);
-    let q = mul(t, 0x76f50f34);
-    swapAcc = (swapAcc + ((mul(rol16(q), 0xc3efea97) + q) >>> 0)) >>> 0;
-    t = rol16((offsets[i + 1] + y) >>> 0);
-    q = mul(t, 0x1881ce3c);
-    swapLast = (mul(rol16(q), 0x35bd1ec9) + q) >>> 0;
-    swapAcc = (swapAcc + swapLast) >>> 0;
-    state = (mul(state, keyA) + x) >>> 0;
-    for (const k of [0xcf98b111, 0x87085b9f, 0x12ceb96d, 0x257e1d83]) {
-      state = mul(rol16(state), k) >>> 0;
-    }
-    acc = (acc + state) >>> 0;
-    t = (mul(state, keyB) + y) >>> 0;
-    t = mul(rol16(t), 0xa27416f5) >>> 0;
-    t = mul(rol16(t), 0xd38396ff) >>> 0;
-    state = mul(rol16(mul(rol16(t), 0x7c932b89)), 0xbfa49f69) >>> 0;
-    acc = (acc + state) >>> 0;
-  }
-
-  const result = Buffer.allocUnsafe(8);
-  result.writeUInt32LE((swapLast ^ state) >>> 0, 0);
-  result.writeUInt32LE((swapAcc ^ acc) >>> 0, 4);
-  return result;
-}
-
-export function generateSecMsGecV2Sync(unixSeconds = Date.now() / 1000) {
-  const epochSeconds = BigInt(Math.floor(unixSeconds)) + WINDOWS_FILE_TIME_EPOCH;
-  const roundedSeconds = epochSeconds - (epochSeconds % 300n);
-  const ticks = roundedSeconds * 10000000n;
-  const dataBuf = Buffer.from(`${ticks}${TRUSTED_CLIENT_TOKEN}`, 'ascii');
-  const shaBuf = createHash('sha256').update(DRM_PREFIX_BUF).update(dataBuf).digest();
-  const cs64Buf = cs64Digest(dataBuf, shaBuf);
-  return `${cs64Buf.toString('hex').toUpperCase()}-${shaBuf.toString('hex').toUpperCase()}`;
-}
-
-function encodeClientWsFrame(opcode, payloadBuf) {
-  const maskKey = randomBytes(4);
-  const len = payloadBuf.length;
-  let headerLen = 2;
-  if (len >= 126 && len < 65536) headerLen = 4;
-  else if (len >= 65536) headerLen = 10;
-
-  const frame = Buffer.allocUnsafe(headerLen + 4 + len);
-  frame[0] = 0x80 | (opcode & 0x0f);
-  if (len < 126) {
-    frame[1] = 0x80 | len;
-  } else if (len < 65536) {
-    frame[1] = 0x80 | 126;
-    frame.writeUInt16BE(len, 2);
-  } else {
-    frame[1] = 0x80 | 127;
-    frame.writeBigUInt64BE(BigInt(len), 2);
-  }
-  maskKey.copy(frame, headerLen);
-  for (let i = 0; i < len; i++) {
-    frame[headerLen + 4 + i] = payloadBuf[i] ^ maskKey[i & 3];
-  }
-  return frame;
-}
-
-function escapeXml(text) {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-async function synthesizeEdgeOverTls({
-  connectHost,
-  hostHeader,
-  pathWithQuery,
-  text,
-  voice,
-  proxyUrl = '',
-  timeoutMs = 6000,
-}) {
-  let tunnelSocket = null;
-  const normalizedProxy = normalizeProxyUrl(proxyUrl);
-  if (normalizedProxy) {
-    try {
-      tunnelSocket = await openProxyTunnel(normalizedProxy, connectHost, 443, 2500);
-    } catch {
-      tunnelSocket = null;
-    }
-  }
-
-  return new Promise((resolve, reject) => {
-    const wsKey = randomBytes(16).toString('base64');
-    const muid = randomBytes(16).toString('hex').toUpperCase();
-    const requestId = randomBytes(16).toString('hex');
-    const lang = voice.startsWith('zh-HK') ? 'zh-HK' : 'zh-CN';
-
-    let upgraded = false;
-    let settled = false;
-    let recvBuf = Buffer.alloc(0);
-    const mp3Chunks = [];
-    let fragOpcode = 0;
-    let fragParts = [];
-
-    const socket = tunnelSocket
-      ? tls.connect({socket: tunnelSocket, servername: connectHost})
-      : tls.connect({host: connectHost, port: 443, servername: connectHost});
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        socket.destroy();
-        reject(new Error('Edge 语音流超时'));
-      }
-    }, timeoutMs);
-
-    const finishOk = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        socket.write(encodeClientWsFrame(0x8, Buffer.alloc(0)));
-        socket.end();
-      } catch {
-        socket.destroy();
-      }
-      const merged = Buffer.concat(mp3Chunks);
-      if (merged.length === 0) reject(new Error('未收到音频数据'));
-      else resolve({audio: merged, serverDate: null, httpStatus: 101});
-    };
-
-    const finishErr = (err, meta = {}) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      if (meta.httpStatus) resolve({audio: null, serverDate: meta.serverDate || null, httpStatus: meta.httpStatus});
-      else reject(err);
-    };
-
-    socket.on('secureConnect', () => {
-      socket.write(
-        [
-          `GET ${pathWithQuery} HTTP/1.1`,
-          `Host: ${hostHeader}`,
-          'Upgrade: websocket',
-          'Connection: Upgrade',
-          `Sec-WebSocket-Key: ${wsKey}`,
-          'Sec-WebSocket-Version: 13',
-          'Pragma: no-cache',
-          'Cache-Control: no-cache',
-          'Origin: chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
-          `User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROMIUM_MAJOR}.0.0.0 Safari/537.36 Edg/${CHROMIUM_MAJOR}.0.0.0`,
-          'Accept-Language: zh-CN,zh;q=0.9,en;q=0.8',
-          `Cookie: muid=${muid};`,
-          '',
-          '',
-        ].join('\r\n'),
-      );
-    });
-
-    const handleCompleteWsMessage = (opcode, payload) => {
-      if (opcode === 0x1 && payload.toString('utf-8').includes('Path:turn.end')) {
-        finishOk();
-      } else if (opcode === 0x2 && payload.length >= 2) {
-        const audioOffset = 2 + payload.readUInt16BE(0);
-        if (audioOffset < payload.length) mp3Chunks.push(Buffer.from(payload.subarray(audioOffset)));
-      } else if (opcode === 0x9) {
-        socket.write(encodeClientWsFrame(0xa, payload));
-      } else if (opcode === 0x8) {
-        if (mp3Chunks.length > 0) finishOk();
-        else finishErr(new Error('Edge 连接关闭'));
-      }
-    };
-
-    const drainWsFrames = () => {
-      while (recvBuf.length >= 2 && !settled) {
-        const b0 = recvBuf[0];
-        const b1 = recvBuf[1];
-        const fin = (b0 & 0x80) !== 0;
-        const opcode = b0 & 0x0f;
-        const masked = (b1 & 0x80) !== 0;
-        let len = b1 & 0x7f;
-        let offset = 2;
-        if (len === 126) {
-          if (recvBuf.length < 4) return;
-          len = recvBuf.readUInt16BE(2);
-          offset = 4;
-        } else if (len === 127) {
-          if (recvBuf.length < 10) return;
-          len = Number(recvBuf.readBigUInt64BE(2));
-          offset = 10;
-        }
-        const maskBytes = masked ? 4 : 0;
-        if (recvBuf.length < offset + maskBytes + len) return;
-        let payload = recvBuf.subarray(offset + maskBytes, offset + maskBytes + len);
-        if (masked) {
-          const mask = recvBuf.subarray(offset, offset + 4);
-          const unmasked = Buffer.allocUnsafe(len);
-          for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ mask[i & 3];
-          payload = unmasked;
-        }
-        recvBuf = recvBuf.subarray(offset + maskBytes + len);
-        if (opcode >= 0x8) handleCompleteWsMessage(opcode, payload);
-        else if (opcode !== 0) {
-          if (fin) handleCompleteWsMessage(opcode, payload);
-          else {
-            fragOpcode = opcode;
-            fragParts = [Buffer.from(payload)];
-          }
-        } else {
-          fragParts.push(Buffer.from(payload));
-          if (fin) {
-            handleCompleteWsMessage(fragOpcode, Buffer.concat(fragParts));
-            fragParts = [];
-          }
-        }
-      }
-    };
-
-    socket.on('data', (chunk) => {
-      recvBuf = Buffer.concat([recvBuf, chunk]);
-      if (!upgraded) {
-        const headerEnd = recvBuf.indexOf('\r\n\r\n');
-        if (headerEnd === -1) return;
-        const rawHeaders = recvBuf.subarray(0, headerEnd).toString('latin1');
-        recvBuf = recvBuf.subarray(headerEnd + 4);
-        const statusCode = Number(rawHeaders.match(/^HTTP\/1\.[01]\s+(\d{3})/i)?.[1] || 0);
-        const serverDate = rawHeaders.match(/^Date:\s*(.+)$/im)?.[1]?.trim() || null;
-        if (statusCode !== 101) {
-          finishErr(new Error(`HTTP ${statusCode}`), {httpStatus: statusCode, serverDate});
-          return;
-        }
-        upgraded = true;
-        const cfgMsg =
-          `Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
-          JSON.stringify({
-            context: {
-              synthesis: {
-                audio: {
-                  metadataoptions: {sentenceBoundaryEnabled: 'false', wordBoundaryEnabled: 'false'},
-                  outputFormat: OUTPUT_FORMAT,
-                },
-              },
-            },
-          });
-        socket.write(encodeClientWsFrame(0x1, Buffer.from(cfgMsg, 'utf-8')));
-        const ssml =
-          `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${lang}">` +
-          `<voice name="${voice}"><prosody rate="+0%" pitch="+0Hz" volume="+0%">${escapeXml(text)}</prosody></voice></speak>`;
-        socket.write(
-          encodeClientWsFrame(
-            0x1,
-            Buffer.from(
-              `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n${ssml}`,
-              'utf-8',
-            ),
-          ),
-        );
-      }
-      if (upgraded) drainWsFrames();
-    });
-
-    socket.on('error', (err) => finishErr(err));
-    socket.on('end', () => {
-      if (!settled) {
-        if (mp3Chunks.length > 0) finishOk();
-        else finishErr(new Error('连接意外结束'));
-      }
-    });
+function computeEffectiveCacheHash({text, cfg, reqOverrides = {}}) {
+  const clipped = text.trim().slice(0, 1500);
+  const voice = reqOverrides.geminiVoice || cfg.geminiVoice || 'Leda';
+  const model = reqOverrides.geminiModel || cfg.geminiModel || 'gemini-3.8-flash-lite-tts';
+  const style = reqOverrides.stylePrompt || cfg.geminiStylePrompt || DEFAULT_GEMINI_STYLE;
+  const engineMode = normalizeEngineMode(reqOverrides.engineMode || cfg.engineMode);
+  return computeCacheHash({
+    text: clipped,
+    voice,
+    model,
+    style,
+    modeHint: `v3:${engineMode}`,
   });
 }
 
-async function synthesizeEdgeBuiltIn(text, voice = 'zh-CN-XiaoxiaoNeural', proxyUrl = '') {
-  const tryAt = async (unixSec) => {
-    const token = generateSecMsGecV2Sync(unixSec);
-    const connId = randomBytes(16).toString('hex');
-    const targets = [
-      {
-        connectHost: 'speech.platform.bing.com',
-        hostHeader: 'speech.platform.bing.com',
-        pathWithQuery: `/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${token}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}&ConnectionId=${connId}`,
-      },
-      {
-        connectHost: 'api.msedgeservices.com',
-        hostHeader: 'speech.platform.bing.com',
-        pathWithQuery: `/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=${TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${token}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}&ConnectionId=${connId}`,
-      },
-    ];
-    let last = {audio: null, serverDate: null, httpStatus: 0};
-    for (const target of targets) {
-      try {
-        const res = await synthesizeEdgeOverTls({...target, text, voice, proxyUrl});
-        if (res.audio) return res;
-        last = res;
-      } catch (err) {
-        last = {audio: null, serverDate: null, httpStatus: 0, err};
-      }
-    }
-    return last;
-  };
-
-  let attempt = await tryAt(Date.now() / 1000);
-  if (!attempt.audio && attempt.serverDate) {
-    const ms = Date.parse(attempt.serverDate);
-    if (Number.isFinite(ms)) attempt = await tryAt(ms / 1000);
-  }
-  if (!attempt.audio) {
-    throw new Error(attempt.err?.message || `晓晓兜底语音连接失败 (HTTP ${attempt.httpStatus})`);
-  }
-  return {buffer: attempt.audio, contentType: 'audio/mpeg', engine: 'edge-v2-fallback'};
-}
-
-// ============================================================================
-// Unified 3-Tier Synthesis Cascade + Disk Cache + Background Prefetch Worker
-// ============================================================================
-
-async function synthesizeWithCascade({text, cfg, reqOverrides = {}, skipCache = false}) {
+export async function synthesizeWithCascade({text, cfg, reqOverrides = {}, skipCache = false}) {
   const clipped = text.trim().slice(0, 1500);
   const voice = reqOverrides.geminiVoice || cfg.geminiVoice || 'Leda';
   const model = reqOverrides.geminiModel || cfg.geminiModel || 'gemini-3.8-flash-lite-tts';
   const style = reqOverrides.stylePrompt || cfg.geminiStylePrompt || DEFAULT_GEMINI_STYLE;
   const apiKey = reqOverrides.geminiApiKey || cfg.geminiApiKey || '';
+  const engineMode = normalizeEngineMode(reqOverrides.engineMode || cfg.engineMode);
 
-  const primaryHash = computeCacheHash({
-    text: clipped,
-    voice,
-    model,
-    style,
-    modeHint: apiKey ? 'gemini-cascade' : 'local-gpu-edge',
-  });
-  const fallbackHash = computeCacheHash({
-    text: clipped,
-    voice: 'zh-CN-XiaoxiaoNeural',
-    model: 'edge-v2-fallback',
-    style: '',
-    modeHint: 'edge-fallback',
-  });
+  const primaryHash = computeEffectiveCacheHash({text: clipped, cfg, reqOverrides});
 
   if (!skipCache) {
+    const tCache = Date.now();
     const diskHit = readDiskCache(primaryHash);
-    if (diskHit) return diskHit;
+    if (diskHit) {
+      const ms = Math.max(1, Date.now() - tCache);
+      lastSynthLatencyMs = ms;
+      lastSynthEngine = diskHit.engine;
+      console.log(
+        `[缓存命中] ${clipped.length}字 | ${ms}ms | ${(diskHit.buffer.length / 1024).toFixed(0)}KB`,
+      );
+      return {...diskHit, latencyMs: ms};
+    }
   }
 
   if (inFlightSynth.has(primaryHash)) {
@@ -1364,9 +1333,23 @@ async function synthesizeWithCascade({text, cfg, reqOverrides = {}, skipCache = 
   }
 
   const workPromise = (async () => {
+    const tTotal = Date.now();
     let geminiErr = null;
 
-    // Tier 1: Gemini 3.8 Flash-Lite via PC (with proxy & multi-model rotation)
+    if (engineMode === 'local-only') {
+      const gpuRes = await trySynthesizeLocalGpu({text: clipped, cfg, reqOverrides});
+      if (gpuRes) {
+        writeDiskCache(primaryHash, gpuRes.buffer, gpuRes.contentType);
+        lastSynthLatencyMs = gpuRes.latencyMs || Date.now() - tTotal;
+        lastSynthEngine = gpuRes.engine;
+        return gpuRes;
+      }
+      throw new Error(
+        '当前为「仅本地模型」模式，但本机和 4060 电脑的 GPT-SoVITS 接口均未连通。请先启动 GPT-SoVITS，或切换为「Gemini 优先」。',
+      );
+    }
+
+    // Tier 1: Gemini TTS via PC (with keep-alive proxy tunnel & multi-model 429 rotation)
     if (apiKey) {
       try {
         const res = await synthesizeGeminiOnPc({
@@ -1378,58 +1361,39 @@ async function synthesizeWithCascade({text, cfg, reqOverrides = {}, skipCache = 
           proxyUrl: cfg.httpProxy,
         });
         writeDiskCache(primaryHash, res.buffer, res.contentType);
+        lastSynthLatencyMs = res.latencyMs || Date.now() - tTotal;
+        lastSynthEngine = res.engine;
         return res;
       } catch (err) {
         geminiErr = err;
-        console.log(`[接力] Gemini 暂不可用 (${err.message})，自动切换电脑本地备用模型…`);
+        if (engineMode === 'gemini-only') {
+          console.log(`[仅Gemini] 合成失败：${err.message}`);
+          throw new Error(`Gemini 合成失败：${err.message}`);
+        }
+        console.log(`[接力] Gemini 暂不可用 (${err.message})，尝试本机/4060 本地模型…`);
       }
+    } else if (engineMode === 'gemini-only') {
+      throw new Error('当前为「仅 Gemini」模式，请先在电脑控制台填写 Gemini API Key 并保存。');
     }
 
-    // Tier 2: Local 4060 GPU (GPT-SoVITS 9880 / Kokoro 8880)
+    // Tier 2: Local / 4060 PC GPU (GPT-SoVITS / Kokoro)
     const gpuRes = await trySynthesizeLocalGpu({text: clipped, cfg, reqOverrides});
     if (gpuRes) {
       writeDiskCache(primaryHash, gpuRes.buffer, gpuRes.contentType);
+      lastSynthLatencyMs = gpuRes.latencyMs || Date.now() - tTotal;
+      lastSynthEngine = gpuRes.engine;
       return {
         ...gpuRes,
         geminiError: geminiErr?.message || '',
       };
     }
 
-    // Tier 3: Built-in Edge Neural v2 (Xiaoxiao) safety net
-    if (cfg.enableEdgeFallback !== false) {
-      if (apiKey) {
-        if (!skipCache) {
-          const fbHit = readDiskCache(fallbackHash);
-          if (fbHit) {
-            return {
-              ...fbHit,
-              engine: 'edge-v2-fallback (cache)',
-              geminiError: geminiErr?.message || '',
-            };
-          }
-        }
-        const edgeRes = await synthesizeEdgeBuiltIn(
-          clipped,
-          'zh-CN-XiaoxiaoNeural',
-          cfg.httpProxy,
-        );
-        writeDiskCache(fallbackHash, edgeRes.buffer, edgeRes.contentType);
-        return {
-          ...edgeRes,
-          geminiError: geminiErr?.message || '',
-        };
-      }
-
-      const edgeRes = await synthesizeEdgeBuiltIn(
-        clipped,
-        'zh-CN-XiaoxiaoNeural',
-        cfg.httpProxy,
+    if (geminiErr) {
+      throw new Error(
+        `Gemini 合成失败（${geminiErr.message}），且本机/4060 本地模型未启动。请检查电脑代理与 API Key，或开启 4060 电脑的 GPT-SoVITS。`,
       );
-      writeDiskCache(primaryHash, edgeRes.buffer, edgeRes.contentType);
-      return edgeRes;
     }
-
-    throw geminiErr || new Error('所有本地与代理语音引擎均未就绪');
+    throw new Error('尚未填写 Gemini API Key，且本机/4060 本地模型未启动。请在电脑控制台完成配置。');
   })();
 
   inFlightSynth.set(primaryHash, workPromise);
@@ -1445,13 +1409,7 @@ function enqueueBackgroundPrefetch(texts, reqOverrides = {}) {
   for (const raw of texts.slice(0, 25)) {
     const clean = String(raw || '').trim();
     if (!clean) continue;
-    const key = computeCacheHash({
-      text: clean.slice(0, 1500),
-      voice: reqOverrides.geminiVoice || cfg.geminiVoice || 'Leda',
-      model: reqOverrides.geminiModel || cfg.geminiModel || 'gemini-3.8-flash-lite-tts',
-      style: reqOverrides.stylePrompt || cfg.geminiStylePrompt || DEFAULT_GEMINI_STYLE,
-      modeHint: cfg.geminiApiKey ? 'gemini-cascade' : 'local-gpu-edge',
-    });
+    const key = computeEffectiveCacheHash({text: clean, cfg, reqOverrides});
     if (readDiskCache(key) || prefetchQueuedKeys.has(key)) continue;
     prefetchQueuedKeys.add(key);
     prefetchQueue.push({key, text: clean, reqOverrides});
@@ -1462,36 +1420,43 @@ function enqueueBackgroundPrefetch(texts, reqOverrides = {}) {
       prefetchQueuedKeys.delete(item.key);
     }
   }
-  if (!prefetchRunning) {
-    void drainPrefetchQueue();
+  const desiredWorkers = Date.now() < geminiRateLimitedUntil ? 1 : 2;
+  while (prefetchActiveWorkers < desiredWorkers && prefetchQueue.length > 0) {
+    void runPrefetchWorker();
   }
 }
 
-async function drainPrefetchQueue() {
-  prefetchRunning = true;
-  while (prefetchQueue.length > 0) {
-    while (activeForegroundTts > 0) {
-      await new Promise((r) => setTimeout(r, 300));
+async function runPrefetchWorker() {
+  prefetchActiveWorkers += 1;
+  try {
+    while (prefetchQueue.length > 0) {
+      if (prefetchActiveWorkers > 1 && Date.now() < geminiRateLimitedUntil) {
+        break;
+      }
+      while (activeForegroundTts > 0) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const job = prefetchQueue.shift();
+      if (!job) break;
+      try {
+        const cfg = loadConfig();
+        await synthesizeWithCascade({
+          text: job.text,
+          cfg,
+          reqOverrides: job.reqOverrides,
+        });
+        prefetchCompletedCount += 1;
+      } catch {
+        // Never crash background queue
+      } finally {
+        prefetchQueuedKeys.delete(job.key);
+      }
+      const paceMs = Date.now() < geminiRateLimitedUntil ? 1200 : 150;
+      await new Promise((r) => setTimeout(r, paceMs));
     }
-    const job = prefetchQueue.shift();
-    if (!job) break;
-    try {
-      const cfg = loadConfig();
-      await synthesizeWithCascade({
-        text: job.text,
-        cfg,
-        reqOverrides: job.reqOverrides,
-      });
-      prefetchCompletedCount += 1;
-    } catch {
-      // Never crash background queue
-    } finally {
-      prefetchQueuedKeys.delete(job.key);
-    }
-    // Gentle 1.2s pacing so Gemini free tier stays happy while filling disk cache
-    await new Promise((r) => setTimeout(r, 1200));
+  } finally {
+    prefetchActiveWorkers = Math.max(0, prefetchActiveWorkers - 1);
   }
-  prefetchRunning = false;
 }
 
 // ============================================================================
@@ -1517,13 +1482,15 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
   const qrPc1Svg = pc1BindUrl ? renderQrSvg(pc1BindUrl, 178) : '';
   const qrPc2Svg = pc2BindUrl ? renderQrSvg(pc2BindUrl, 178) : '';
   const mb = (cacheStats.bytes / (1024 * 1024)).toFixed(1);
+  const engineMode = normalizeEngineMode(cfg.engineMode);
+  const gptUrlsDisplay = String(cfg.gptSovitsUrls || cfg.gptSovitsUrl || 'http://127.0.0.1:9880/tts');
 
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>清韵听书 · 双电脑极速代理与缓存控制台</title>
+  <title>清韵听书 · 极速 Gemini 代理与本地模型控制台</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Microsoft YaHei", sans-serif; background: #FAF8F3; color: #1F1D1A; margin: 0; padding: 24px 16px 60px; }
     .wrap { max-width: 780px; margin: 0 auto; }
@@ -1536,7 +1503,8 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
     .warn { background: #FEF3C7; color: #92400E; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
     label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 5px; color: #3A2E21; }
-    input, select { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #D8C9AA; border-radius: 10px; font-size: 13px; background: #FAF8F3; }
+    input, select, textarea { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #D8C9AA; border-radius: 10px; font-size: 13px; background: #FAF8F3; font-family: inherit; }
+    textarea { min-height: 62px; resize: vertical; }
     .field { margin-bottom: 12px; }
     .btn { background: #8C4A32; color: #FFF; border: none; border-radius: 10px; padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer; }
     .btn.sec { background: #EFE9DD; color: #1F1D1A; }
@@ -1549,26 +1517,35 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
   <div class="wrap">
     <div class="card">
       <div>
-        <span class="pill ok">🟢 本机后端已开端口 127.0.0.1:${activePort}（普通电脑 &amp; 4060 电脑通用）</span>
-        <span class="pill ${cfg.geminiApiKey ? 'ok' : 'warn'}">${cfg.geminiApiKey ? '⚡ Gemini 代理预合成已就绪' : '🔑 待填写 Gemini API Key'}</span>
-        <span class="pill ${gpuStatus.ready ? 'ok' : 'warn'}">${gpuStatus.ready ? `🚀 本机显卡模型已就绪 (${gpuStatus.type})` : '🛡️ 内置晓晓兜底已就绪（无需显卡照样跑）'}</span>
-        <span class="pill ok">💾 硬盘缓存：${cacheStats.count} 段 (${mb} MB) · 队列剩余 ${prefetchQueue.length}</span>
+        <span class="pill ok">🟢 后端 ${BACKEND_VERSION} · 端口 127.0.0.1:${activePort}</span>
+        <span class="pill ${cfg.geminiApiKey ? 'ok' : 'warn'}">${cfg.geminiApiKey ? '⚡ Gemini 隧道复用已就绪' : '🔑 待填写 Gemini API Key'}</span>
+        <span class="pill ${gpuStatus.ready ? 'ok' : 'warn'}">${gpuStatus.ready ? `🚀 本地模型已连通 (${gpuStatus.type}${gpuStatus.endpoint ? ` · ${gpuStatus.endpoint}` : ''})` : '⏸️ 本地/4060 GPT-SoVITS 未开启（可选）'}</span>
+        <span class="pill ok">💾 硬盘缓存：${cacheStats.count} 段 (${mb} MB) · 预合成队列 ${prefetchQueue.length}</span>
+        ${lastSynthLatencyMs > 0 ? `<span class="pill ok">⏱️ 最近耗时：${lastSynthLatencyMs}ms (${escapeHtml(lastSynthEngine)})</span>` : ''}
       </div>
-      <h1>清韵听书 · 双电脑通用语音后端控制台 (${escapeHtml(cfg.pcName)})</h1>
-      <p>任何 Windows 电脑（不管有没有 4060 显卡）打开本程序都会在本机开启 <strong>${activePort} 端口</strong> 独立服务。两台电脑分别运行后各自拥有自己的 Tailscale 网址，在手机端自由切换、自动接力！接力顺序：<strong>① Gemini 代理预合成存硬盘 ➔ ② 本地 GPT-SoVITS（若本机开启）➔ ③ 内置晓晓兜底</strong>。</p>
+      <h1>清韵听书 · 极速语音后端控制台 (${escapeHtml(cfg.pcName)})</h1>
+      <p>已彻底移除晓晓/Edge 兜底。本后端启用 <strong>TLS 长连接复用 + 双路并发后台预合成 + 硬盘缓存</strong>；手机只连这一台主后端，主后端自动调度 <strong>① Gemini 免费 TTS ➔ ② 本机 / 4060 电脑 GPT-SoVITS</strong>。</p>
     </div>
 
     <form class="card" id="cfgForm">
-      <h2>1. 本机参数配置（填完点保存立即写入本机 config.json）</h2>
+      <h2>1. 引擎与代理配置（保存后立即写入本机 config.json）</h2>
       <div class="grid">
+        <div class="field">
+          <label>语音引擎策略</label>
+          <select name="engineMode">
+            <option value="gemini-first" ${engineMode === 'gemini-first' ? 'selected' : ''}>Gemini 优先 ➔ 本机/4060 本地模型（推荐）</option>
+            <option value="gemini-only" ${engineMode === 'gemini-only' ? 'selected' : ''}>仅 Gemini（不切本地模型）</option>
+            <option value="local-only" ${engineMode === 'local-only' ? 'selected' : ''}>仅本地模型（只用本机/4060 GPT-SoVITS）</option>
+          </select>
+        </div>
         <div class="field">
           <label>Gemini 免费 API Key（AIza...）</label>
           <input name="geminiApiKey" type="password" placeholder="粘贴 AIza... 开头的免费 Key" value="${escapeHtml(cfg.geminiApiKey)}" />
         </div>
         <div class="field">
           <label>本机网络代理地址（Clash / v2ray 端口，选填）</label>
-          <input name="httpProxy" placeholder="例如 http://127.0.0.1:7897 或 127.0.0.1:7890" value="${escapeHtml(cfg.httpProxy)}" />
-          <div class="hint">若电脑开了梯子，直接填 127.0.0.1:7890 或 http://127.0.0.1:7897 均可（会自动补全 http://）。</div>
+          <input name="httpProxy" placeholder="例如 127.0.0.1:7890 或 http://127.0.0.1:7897" value="${escapeHtml(cfg.httpProxy)}" />
+          <div class="hint">直接填 <code>127.0.0.1:7890</code> 即可（自动补全 <code>http://</code>，并复用 TLS 长连接加速）。</div>
         </div>
         <div class="field">
           <label>首选 Gemini 免费模型</label>
@@ -1586,6 +1563,11 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
               .join('')}
           </select>
         </div>
+        <div class="field">
+          <label>这台电脑的 Tailscale 永久 HTTPS 网址</label>
+          <input name="tailscaleUrl" placeholder="例如 https://my-pc.tailxxxx.ts.net" value="${escapeHtml(effectiveTailscale)}" />
+          <div class="hint">终端执行一次 <code>tailscale serve --bg ${activePort}</code> 即把本机 ${activePort} 端口映射成永久 HTTPS。</div>
+        </div>
       </div>
 
       <div class="field">
@@ -1593,49 +1575,46 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
         <input name="geminiStylePrompt" value="${escapeHtml(cfg.geminiStylePrompt)}" />
       </div>
 
+      <div class="field">
+        <label>本地模型接口（GPT-SoVITS，支持本机 + 4060 电脑多地址，逗号或换行分隔，按顺序自动尝试）</label>
+        <textarea name="gptSovitsUrls" placeholder="http://127.0.0.1:9880/tts&#10;http://192.168.1.100:9880/tts">${escapeHtml(gptUrlsDisplay)}</textarea>
+        <div class="hint">若 4060 电脑只跑 GPT-SoVITS，把它的局域网或 Tailscale 地址（如 <code>http://192.168.1.88:9880/tts</code>）另起一行填在下面即可；未开启的地址会自动跳过（60 秒免重复探测）。</div>
+      </div>
+
       <div class="grid">
         <div class="field">
-          <label>这台电脑的 Tailscale 永久 HTTPS 网址</label>
-          <input name="tailscaleUrl" placeholder="例如 https://my-pc.tailxxxx.ts.net" value="${escapeHtml(effectiveTailscale)}" />
-          <div class="hint">在终端执行一次 <code>tailscale serve --bg ${activePort}</code> 即把本机 ${activePort} 端口映射成永久 HTTPS！</div>
-        </div>
-        <div class="field">
-          <label>可选：本机 GPT-SoVITS 显卡接口（默认 9880，普通电脑没装可忽略）</label>
-          <input name="gptSovitsUrl" value="${escapeHtml(cfg.gptSovitsUrl)}" />
-        </div>
-        <div class="field">
-          <label>可选：GPT-SoVITS 参考音频路径（仅显卡模型需要）</label>
+          <label>可选：GPT-SoVITS 参考音频路径（仅本地模型需要）</label>
           <input name="gptSovitsRefAudioPath" placeholder="例如 D:/GPT-SoVITS/ref/jok.wav" value="${escapeHtml(cfg.gptSovitsRefAudioPath)}" />
         </div>
         <div class="field">
-          <label>可选：GPT-SoVITS 参考台词（仅显卡模型需要）</label>
+          <label>可选：GPT-SoVITS 参考台词（仅本地模型需要）</label>
           <input name="gptSovitsPromptText" placeholder="填写参考音频里说的那句话" value="${escapeHtml(cfg.gptSovitsPromptText)}" />
         </div>
       </div>
 
       <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:8px;">
         <button type="submit" class="btn">💾 保存配置到本机</button>
-        <button type="button" class="btn sec" onclick="testAudition()">🔊 在电脑上试听一句（顺便测通 Gemini）</button>
+        <button type="button" class="btn sec" onclick="testAudition()">🔊 试听一句（顺便测速）</button>
         <button type="button" class="btn sec" onclick="clearCache()">🗑️ 清空硬盘缓存</button>
         <span id="msg" class="status-msg"></span>
       </div>
     </form>
 
     <div class="card">
-      <h2>2. Tailscale 双电脑永久连接手机指南（两台电脑都各自执行一遍）</h2>
-      <p>① 两台电脑和 iPhone 都登录同一个 <strong>Tailscale</strong> 账号；</p>
-      <p>② 分别在每台电脑的终端（PowerShell / CMD）里执行下面这一行命令（把各自本机的 ${activePort} 端口映射为永久 HTTPS）：</p>
+      <h2>2. Tailscale 连接手机指南</h2>
+      <p>① 主电脑和 iPhone 登录同一个 <strong>Tailscale</strong> 账号；</p>
+      <p>② 在主电脑终端（PowerShell / CMD）执行下面这一行命令（只需一次）：</p>
       <div class="code">tailscale serve --bg ${activePort}</div>
-      <p style="margin-top:10px;">③ 把这台电脑的 <code>${escapeHtml(effectiveTailscale || 'https://这台电脑名.tailxxxx.ts.net')}</code> 填入手机「清韵听书」➔ 设置 ➔ <strong>模式二（双电脑后端）</strong> 的 <strong>「电脑 1」</strong> 或 <strong>「电脑 2」</strong> 框里，或直接扫下方对应二维码：</p>
+      <p style="margin-top:10px;">③ 把 <code>${escapeHtml(effectiveTailscale || 'https://这台电脑名.tailxxxx.ts.net')}</code> 填入手机「清韵听书」➔ 设置 ➔ <strong>模式二（电脑后端）</strong>，或直接扫码绑定：</p>
       ${
         qrPc1Svg && qrPc2Svg
           ? `<div class="grid" style="margin-top:14px;">
                <div class="qr-card">
-                 <div style="font-size:13px; font-weight:600; color:#8C4A32; margin-bottom:8px;">📱 扫码将这台电脑绑定为【电脑 1（主力机）】</div>
+                 <div style="font-size:13px; font-weight:600; color:#8C4A32; margin-bottom:8px;">📱 扫码绑定为主电脑（电脑 1）</div>
                  <div style="display:inline-block; padding:8px; background:#FFF; border:1px solid #E5DFD2; border-radius:12px;">${qrPc1Svg}</div>
                </div>
                <div class="qr-card">
-                 <div style="font-size:13px; font-weight:600; color:#8C4A32; margin-bottom:8px;">📱 扫码将这台电脑绑定为【电脑 2（备用机）】</div>
+                 <div style="font-size:13px; font-weight:600; color:#8C4A32; margin-bottom:8px;">📱 扫码绑定为备用电脑（电脑 2）</div>
                  <div style="display:inline-block; padding:8px; background:#FFF; border:1px solid #E5DFD2; border-radius:12px;">${qrPc2Svg}</div>
                </div>
              </div>`
@@ -1669,20 +1648,24 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
     async function testAudition() {
       msg.style.color = '#92400E';
       msg.textContent = '⏳ 正在合成试听音频…';
+      const t0 = performance.now();
       try {
         const res = await fetch('/tts', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
-            text: '你好呀，电脑极速代理与本地接力后端已经完全跑通，现在听五万字长文都会毫秒秒开啦。',
+            text: '你好呀，新版极速语音后端已经跑通，长连接复用和双路预合成都已开启。',
             skipCache: true
           })
         });
         if (!res.ok) {
           const t = await res.text();
-          throw new Error(t);
+          let errMsg = t;
+          try { errMsg = JSON.parse(t).error || t; } catch {}
+          throw new Error(errMsg);
         }
         const eng = res.headers.get('X-Qingyun-Engine') || 'ok';
+        const latencyMs = res.headers.get('X-Qingyun-Latency-Ms') || Math.round(performance.now() - t0);
         const rawGeminiErr = res.headers.get('X-Qingyun-Gemini-Error') || '';
         const geminiErr = rawGeminiErr ? decodeURIComponent(rawGeminiErr) : '';
         const blob = await res.blob();
@@ -1690,13 +1673,13 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
         new Audio(url).play();
         if (eng.startsWith('gemini:')) {
           msg.style.color = '#176B3A';
-          msg.textContent = '✅ 试听成功！当前发声引擎：' + eng + '（Gemini 直连已打通）';
+          msg.textContent = '✅ 试听成功！引擎：' + eng + ' · 耗时 ' + latencyMs + 'ms';
         } else if (geminiErr) {
           msg.style.color = '#B45309';
-          msg.textContent = '⚠️ 已自动用备用音色出声（' + eng + '）｜Gemini 未生效原因：' + geminiErr;
+          msg.textContent = '⚠️ 已由本地模型出声（' + eng + ' · ' + latencyMs + 'ms）｜Gemini 原因：' + geminiErr;
         } else {
           msg.style.color = '#176B3A';
-          msg.textContent = '✅ 试听成功！当前发声引擎：' + eng;
+          msg.textContent = '✅ 试听成功！引擎：' + eng + ' · 耗时 ' + latencyMs + 'ms';
         }
       } catch (err) {
         msg.style.color = '#B91C1C';
@@ -1752,6 +1735,7 @@ export function startPcServer(options = {}) {
         };
 
   let activePort = normalizedOpts.port;
+  let upgradeRetried = false;
   ensureCacheDir();
   void probeTailscaleDomain();
 
@@ -1769,27 +1753,62 @@ export function startPcServer(options = {}) {
     if (req.method === 'GET' && path === '/health') {
       const gpu = await detectLocalGpuStatus(cfg);
       const cacheStats = getDiskCacheStats();
+      const engineMode = normalizeEngineMode(cfg.engineMode);
+      const engineLabel =
+        engineMode === 'local-only'
+          ? gpu.ready
+            ? gpu.type
+            : 'local-offline'
+          : engineMode === 'gemini-only'
+            ? cfg.geminiApiKey
+              ? 'gemini-only'
+              : 'gemini-unconfigured'
+            : cfg.geminiApiKey
+              ? gpu.ready
+                ? `gemini+${gpu.type}`
+                : 'gemini'
+              : gpu.ready
+                ? gpu.type
+                : 'unconfigured';
+
       res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
       res.end(
         JSON.stringify({
           ok: true,
           app: 'qingyun-pc-backend',
+          version: BACKEND_VERSION,
           name: cfg.pcName,
+          engineMode,
           geminiReady: Boolean(cfg.geminiApiKey),
           proxyConfigured: Boolean(cfg.httpProxy),
           lastGeminiError: lastGeminiErrorMessage,
+          lastLatencyMs: lastSynthLatencyMs,
+          lastEngine: lastSynthEngine,
           gpuReady: gpu.ready,
           gpuType: gpu.type,
+          gpuEndpoint: gpu.endpoint || '',
           cacheCount: cacheStats.count,
           prefetchQueued: prefetchQueue.length,
           prefetchCompleted: prefetchCompletedCount,
-          engine: cfg.geminiApiKey
-            ? `gemini+${gpu.ready ? gpu.type : 'edge-v2'}`
-            : gpu.ready
-              ? `${gpu.type}+edge-v2`
-              : 'edge-v2',
+          engine: engineLabel,
         }),
       );
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/shutdown') {
+      const remoteAddr = req.socket?.remoteAddress || '';
+      if (remoteAddr !== '127.0.0.1' && remoteAddr !== '::1' && remoteAddr !== '::ffff:127.0.0.1') {
+        res.writeHead(403, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+        res.end(JSON.stringify({error: 'Forbidden'}));
+        return;
+      }
+      res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+      res.end(JSON.stringify({ok: true}));
+      console.log('[系统] 收到新版后端接管请求，正在平滑退出旧进程…');
+      clearProxyTunnelPool();
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 500);
       return;
     }
 
@@ -1841,7 +1860,7 @@ export function startPcServer(options = {}) {
     }
 
     if (path === '/tts' || path === '/api/tts' || path === '/v1/audio/speech') {
-      activeForegroundTts += 1;
+      let isForeground = true;
       try {
         let text = '';
         let reqOverrides = {};
@@ -1853,6 +1872,9 @@ export function startPcServer(options = {}) {
           const body = await readJsonBody(req);
           text = String(body.text || body.input || '').trim();
           skipCache = Boolean(body.skipCache);
+          if (body.priority === 'prefetch') {
+            isForeground = false;
+          }
           reqOverrides = {
             geminiVoice: body.geminiVoice,
             geminiModel: body.geminiModel,
@@ -1871,17 +1893,25 @@ export function startPcServer(options = {}) {
           return;
         }
 
+        if (isForeground) {
+          activeForegroundTts += 1;
+        }
+
+        const tReq = Date.now();
         const result = await synthesizeWithCascade({
           text,
           cfg,
           reqOverrides,
           skipCache,
         });
+        const latencyMs = result.latencyMs ?? Math.max(1, Date.now() - tReq);
 
         const headers = {
           ...CORS_HEADERS,
           'Content-Type': result.contentType,
           'X-Qingyun-Engine': result.engine,
+          'X-Qingyun-Latency-Ms': String(latencyMs),
+          'X-Qingyun-Backend-Version': BACKEND_VERSION,
           'Cache-Control': 'public, max-age=3600',
         };
         if (result.geminiError) {
@@ -1897,7 +1927,9 @@ export function startPcServer(options = {}) {
           }),
         );
       } finally {
-        activeForegroundTts = Math.max(0, activeForegroundTts - 1);
+        if (isForeground) {
+          activeForegroundTts = Math.max(0, activeForegroundTts - 1);
+        }
       }
       return;
     }
@@ -1912,11 +1944,38 @@ export function startPcServer(options = {}) {
         const probe = await httpRequestBuffer(`http://127.0.0.1:${activePort}/health`, {
           timeoutMs: 1200,
         });
-        if (probe.status === 200 && probe.buffer.toString('utf-8').includes('qingyun-pc-backend')) {
-          if (normalizedOpts.autoOpenBrowser) {
-            openLocalBrowser(`http://127.0.0.1:${activePort}`);
+        if (probe.status === 200) {
+          const info = JSON.parse(probe.buffer.toString('utf-8') || '{}');
+          if (info.app === 'qingyun-pc-backend') {
+            if (info.version === BACKEND_VERSION) {
+              console.log(`[提示] 最新版后端 (${BACKEND_VERSION}) 已在端口 ${activePort} 运行中。`);
+              if (normalizedOpts.autoOpenBrowser) {
+                openLocalBrowser(`http://127.0.0.1:${activePort}`);
+              }
+              return;
+            }
+            // Older version is holding the port: try graceful /api/shutdown first
+            if (!upgradeRetried) {
+              upgradeRetried = true;
+              try {
+                const stopRes = await httpRequestBuffer(
+                  `http://127.0.0.1:${activePort}/api/shutdown`,
+                  {method: 'POST', timeoutMs: 1000},
+                );
+                if (stopRes.status === 200) {
+                  setTimeout(() => server.listen(activePort, '127.0.0.1'), 450);
+                  return;
+                }
+              } catch {
+                // Pre-v3 backend does not have /api/shutdown
+              }
+            }
+            console.error('\n========================================================');
+            console.error(`  [警告] 端口 ${activePort} 仍被旧版清韵后端 (${info.version || '旧版'}) 占用！`);
+            console.error('  请先关掉之前打开的所有旧黑框窗口，再重新双击启动本程序！');
+            console.error('========================================================\n');
+            return;
           }
-          return;
         }
       } catch {
         // ignore
@@ -1931,8 +1990,8 @@ export function startPcServer(options = {}) {
   server.listen(activePort, '127.0.0.1', () => {
     const localUrl = `http://127.0.0.1:${activePort}`;
     console.log(`\n========================================================`);
-    console.log(`  清韵听书 · 电脑全能语音后端已启动: ${localUrl}`);
-    console.log(`  在浏览器中可可视化配置 Gemini Key / 代理 / Tailscale！`);
+    console.log(`  清韵听书 · 极速语音后端 ${BACKEND_VERSION} 已启动: ${localUrl}`);
+    console.log(`  已移除晓晓兜底｜支持 TLS 连接复用 + 双路预合成 + 4060 本地模型`);
     console.log(`========================================================\n`);
 
     if (normalizedOpts.autoOpenBrowser) {

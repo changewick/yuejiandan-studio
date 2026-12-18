@@ -788,6 +788,7 @@ export async function synthesizeGptSovits(params: {
     model?: GeminiTtsModel;
     stylePrompt?: string;
   };
+  priority?: 'playback' | 'prefetch';
   signal?: AbortSignal;
 }): Promise<Blob> {
   if (params.signal?.aborted) {
@@ -822,6 +823,7 @@ export async function synthesizeGptSovits(params: {
     prompt_lang: params.config.promptLang || 'zh',
     media_type: 'wav',
     streaming_mode: false,
+    ...(params.priority ? {priority: params.priority} : {}),
     ...(params.geminiHints
       ? {
           geminiVoice: params.geminiHints.voice,
@@ -869,8 +871,17 @@ export async function synthesizeGptSovits(params: {
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        let parsedErr = errText;
+        try {
+          const obj = JSON.parse(errText) as {error?: string};
+          if (obj && typeof obj.error === 'string' && obj.error.trim()) {
+            parsedErr = obj.error.trim();
+          }
+        } catch {
+          // keep raw errText
+        }
         throw new Error(
-          `${candidate.label} 返回错误 (${res.status})：${errText.slice(0, 100) || '请检查电脑端服务状态'}`,
+          `${candidate.label} 返回错误 (${res.status})：${parsedErr.slice(0, 140) || '请检查电脑端服务状态'}`,
         );
       }
 
@@ -983,17 +994,29 @@ export async function probeLocalBackendHealth(
       }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        app?: string;
+        version?: string;
         engine?: string;
         cacheCount?: number;
+        lastLatencyMs?: number;
         lastGeminiError?: string;
       };
+      const verNote = data.version
+        ? ` · ${data.version}`
+        : data.app === 'qingyun-pc-backend'
+          ? ' · ⚠️ 旧版后端，请更新重启'
+          : '';
       const cacheNote = typeof data.cacheCount === 'number' ? ` · 硬盘已缓存 ${data.cacheCount} 段` : '';
+      const synthNote =
+        typeof data.lastLatencyMs === 'number' && data.lastLatencyMs > 0
+          ? ` · 最近合成 ${data.lastLatencyMs}ms`
+          : '';
       const geminiErrNote = data.lastGeminiError
         ? ` · ⚠️ Gemini: ${String(data.lastGeminiError).slice(0, 42)}`
         : '';
       return {
         ok: data.ok !== false,
-        message: `🟢 在线 (${ms}ms · ${data.engine || '就绪'}${cacheNote}${geminiErrNote})`,
+        message: `🟢 在线 (${ms}ms · ${data.engine || '就绪'}${verNote}${cacheNote}${synthNote}${geminiErrNote})`,
       };
     } finally {
       clearTimeout(timer);
