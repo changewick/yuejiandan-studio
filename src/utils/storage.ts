@@ -476,3 +476,37 @@ export function saveExtendedVoices(voices: ExtendedVoiceItem[]): void {
     // ignore
   }
 }
+
+export function consumeLocalEndpointBinding(
+  currentSettings: ReaderSettings,
+): {nextSettings: ReaderSettings; message: string} | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawUrl = params.get('bindLocal')?.trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+
+    const cleanUrl = rawUrl.replace(/\/+$/, '');
+    const nextSettings: ReaderSettings = {
+      ...currentSettings,
+      ttsMode: 'gptsovits',
+      customLocalTts: {
+        ...currentSettings.customLocalTts,
+        endpointUrl: cleanUrl,
+      },
+    };
+
+    params.delete('bindLocal');
+    const nextQuery = params.toString();
+    const cleanBrowserUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanBrowserUrl);
+    saveSettings(nextSettings);
+
+    return {
+      nextSettings,
+      message: '已绑定你的 Tailscale 电脑极速后端，现在可直接畅听！',
+    };
+  } catch {
+    return null;
+  }
+}

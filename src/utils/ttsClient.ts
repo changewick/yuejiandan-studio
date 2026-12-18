@@ -690,6 +690,11 @@ export async function synthesizeGptSovits(params: {
   text: string;
   scriptMode: boolean;
   config: CustomLocalTtsConfig;
+  geminiHints?: {
+    voice?: string;
+    model?: GeminiTtsModel;
+    stylePrompt?: string;
+  };
   signal?: AbortSignal;
 }): Promise<Blob> {
   if (params.signal?.aborted) {
@@ -708,7 +713,7 @@ export async function synthesizeGptSovits(params: {
     !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(targetUrl)
   ) {
     throw new Error(
-      'Safari 不允许从 HTTPS 网页直接请求 http:// 局域网地址，请使用 Tailscale HTTPS 或穿透后的 https:// 地址。',
+      'Safari 不允许从 HTTPS 网页直接请求 http:// 局域网地址，请使用 Tailscale HTTPS（https://你的电脑名.tailxxxx.ts.net）。',
     );
   }
 
@@ -735,6 +740,13 @@ export async function synthesizeGptSovits(params: {
     prompt_lang: params.config.promptLang || 'zh',
     media_type: 'wav',
     streaming_mode: false,
+    ...(params.geminiHints
+      ? {
+          geminiVoice: params.geminiHints.voice,
+          geminiModel: params.geminiHints.model,
+          stylePrompt: params.geminiHints.stylePrompt,
+        }
+      : {}),
   };
 
   const t0 = performance.now();
@@ -751,20 +763,20 @@ export async function synthesizeGptSovits(params: {
       throw createAbortError();
     }
     throw new Error(
-      '无法连接本地 GPT-SoVITS 接口：请确认电脑端 API 已启动、使用 https:// 地址（如 Tailscale）且开启了 CORS 跨域。',
+      '无法连接电脑后端 / GPT-SoVITS 接口：请确认电脑端已启动、Tailscale 已连上且地址以 https:// 开头。',
     );
   }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new Error(
-      `GPT-SoVITS 返回错误 (${res.status})：${errText.slice(0, 100) || '请检查参考音频路径与接口参数'}`,
+      `电脑后端返回错误 (${res.status})：${errText.slice(0, 100) || '请检查电脑端配置与服务状态'}`,
     );
   }
 
   const rawBlob = await res.blob();
   if (!rawBlob.size) {
-    throw new Error('GPT-SoVITS 返回了空音频，请检查服务端日志。');
+    throw new Error('电脑后端返回了空音频，请检查电脑控制台日志。');
   }
 
   recordTtsNetworkRequest(performance.now() - t0);
@@ -773,4 +785,78 @@ export async function synthesizeGptSovits(params: {
     return new Blob([rawBlob], {type: 'audio/wav'});
   }
   return rawBlob;
+}
+
+/**
+ * Fire-and-forget hint telling the upgraded PC backend to pre-synthesize upcoming paragraphs
+ * into its local disk cache so mobile playback switches paragraphs in <10ms.
+ * Silently ignored if the target is a plain GPT-SoVITS server without /prefetch.
+ */
+export function triggerPcBackgroundPrefetch(params: {
+  endpointUrl: string;
+  texts: string[];
+  geminiVoice?: string;
+  geminiModel?: GeminiTtsModel;
+  stylePrompt?: string;
+}): void {
+  const trimmed = params.endpointUrl.trim();
+  if (!trimmed || params.texts.length === 0) return;
+  try {
+    const u = new URL(trimmed);
+    u.pathname = '/prefetch';
+    u.search = '';
+    void fetch(u.toString(), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        texts: params.texts.slice(0, 18),
+        geminiVoice: params.geminiVoice,
+        geminiModel: params.geminiModel,
+        stylePrompt: params.stylePrompt,
+      }),
+    }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+export async function probeLocalBackendHealth(
+  rawEndpoint: string,
+): Promise<{ok: boolean; message: string}> {
+  const trimmed = rawEndpoint.trim();
+  if (!trimmed) {
+    return {ok: false, message: '请先填入 Tailscale HTTPS 网址'};
+  }
+  const t0 = performance.now();
+  try {
+    const u = new URL(trimmed);
+    u.pathname = '/health';
+    u.search = '';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const res = await fetch(u.toString(), {method: 'GET', signal: controller.signal});
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      if (!res.ok) {
+        return {ok: false, message: `连接返回 HTTP ${res.status}`};
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        engine?: string;
+        cacheCount?: number;
+      };
+      const cacheNote = typeof data.cacheCount === 'number' ? ` · 硬盘已缓存 ${data.cacheCount} 段` : '';
+      return {
+        ok: data.ok !== false,
+        message: `🟢 在线 (${ms}ms · ${data.engine || '就绪'}${cacheNote})`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return {
+      ok: false,
+      message: '🔴 无法连接：请确认手机与电脑都已开启 Tailscale，且电脑后端运行中',
+    };
+  }
 }

@@ -38,6 +38,7 @@ import {isEngineConfigured, useAudioReader} from './hooks/useAudioReader';
 import type {BookDocument, ReaderSettings} from './types/reader';
 import {PERF_ENABLED, recordDomParagraphCount} from './utils/perfMonitor';
 import {
+  consumeLocalEndpointBinding,
   flushPendingLegacyMigration,
   hydrateBookParagraphs,
   loadActiveBookId,
@@ -103,6 +104,11 @@ export default function App() {
 
   useEffect(() => {
     void flushPendingLegacyMigration();
+    const bound = consumeLocalEndpointBinding(settings);
+    if (bound) {
+      setSettings(bound.nextSettings);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const activeBook = useMemo(

@@ -7,3 +7,4 @@ pc-backend/*.exe
 pc-backend/*.tmp
 pc-backend/tunnel.log
 pc-backend/config.json
+pc-backend/cache/
