@@ -23,7 +23,10 @@ import {
 } from '../data/voices';
 import type {GptSovitsLang, ReaderSettings} from '../types/reader';
 import {clearAudioCache, getAudioCacheStats} from '../utils/audioCache';
-import {resetGeminiModelResolutionCache} from '../utils/ttsClient';
+import {
+  probeLocalBackendHealth,
+  resetGeminiModelResolutionCache,
+} from '../utils/ttsClient';
 import {BottomSheet} from './BottomSheet';
 
 export type SettingsTab = 'engine' | 'appearance' | 'app';
@@ -68,6 +71,10 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [showApiKeyPlain, setShowApiKeyPlain] = useState(false);
+  const [localProbe, setLocalProbe] = useState<{loading: boolean; message: string}>({
+    loading: false,
+    message: '',
+  });
   const [cacheStats, setCacheStats] = useState<{count: number; bytes: number}>({
     count: 0,
     bytes: 0,
@@ -413,19 +420,37 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 }}
               >
                 <div className="text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
-                  保留原版 <strong>GPT-SoVITS</strong> 本地模型直连协议（兼容 <code>api_v2.py</code> /{' '}
-                  <code>/tts</code> 接口，后续用你 4060 电脑的 Tailscale HTTPS 地址即可直接发请求合成专属克隆音色）。
+                  填入你电脑的 <strong>Tailscale 永久 HTTPS 网址</strong>（如 <code>https://my-pc.tailxxxx.ts.net</code>）：
+                  同时兼容<strong>「电脑全能后端（Gemini 代理后台预合成硬盘缓存 ➔ 4060 GPT-SoVITS ➔ 晓晓兜底）」</strong>与原生 GPT-SoVITS <code>/tts</code> 接口。
                 </div>
 
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold">GPT-SoVITS 接口地址（/tts）</label>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold">电脑后端 / GPT-SoVITS 地址（Tailscale HTTPS）</label>
+                    <button
+                      type="button"
+                      disabled={localProbe.loading}
+                      onClick={async () => {
+                        setLocalProbe({loading: true, message: '检测中…'});
+                        const res = await probeLocalBackendHealth(settings.customLocalTts.endpointUrl);
+                        setLocalProbe({loading: false, message: res.message});
+                      }}
+                      className="rounded-lg px-2.5 py-1 text-[11px] font-semibold active:opacity-80"
+                      style={{
+                        backgroundColor: 'var(--accent-soft)',
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      {localProbe.loading ? '检测中…' : '一键检测连接'}
+                    </button>
+                  </div>
                   <input
                     type="url"
                     inputMode="url"
                     autoCapitalize="off"
                     autoCorrect="off"
                     spellCheck={false}
-                    placeholder="https://your-4060.ts.net/tts"
+                    placeholder="https://你的电脑名.tailxxxx.ts.net"
                     value={settings.customLocalTts.endpointUrl}
                     onChange={(e) =>
                       onUpdate({
@@ -442,6 +467,11 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                       border: '1px solid var(--border-strong)',
                     }}
                   />
+                  {localProbe.message && (
+                    <div className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
+                      {localProbe.message}
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-1">

@@ -20,6 +20,7 @@ import {
   RateLimitError,
   synthesizeGeminiDirect,
   synthesizeGptSovits,
+  triggerPcBackgroundPrefetch,
 } from '../utils/ttsClient';
 
 export type PlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused';
@@ -456,6 +457,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
                 text: rawText,
                 scriptMode: effectiveScriptMode,
                 config: currentSettings.customLocalTts,
+                geminiHints: {
+                  voice: currentSettings.geminiDirect.prebuiltVoice,
+                  model: currentSettings.geminiDirect.model,
+                  stylePrompt: currentSettings.geminiDirect.stylePrompt,
+                },
                 signal: controller.signal,
               })
             : await synthesizeGeminiDirect({
@@ -505,6 +511,23 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
 
       const currentSettings = settingsRef.current;
       if (!isEngineConfigured(currentSettings)) return;
+
+      // Tell PC backend to silently pre-synthesize the next 18 paragraphs into its local disk cache
+      if (currentSettings.ttsMode === 'gptsovits') {
+        const upcomingTexts = currentBook.paragraphs
+          .slice(anchorIndex + 1, anchorIndex + 19)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (upcomingTexts.length > 0) {
+          triggerPcBackgroundPrefetch({
+            endpointUrl: currentSettings.customLocalTts.endpointUrl,
+            texts: upcomingTexts,
+            geminiVoice: currentSettings.geminiDirect.prebuiltVoice,
+            geminiModel: currentSettings.geminiDirect.model,
+            stylePrompt: currentSettings.geminiDirect.stylePrompt,
+          });
+        }
+      }
 
       const lookaheadCount = getPrefetchLookaheadCount(currentSettings);
       const currentText = currentBook.paragraphs[anchorIndex]?.trim();
