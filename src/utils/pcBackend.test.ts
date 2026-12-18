@@ -8,10 +8,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 // @ts-ignore JS module imported cleanly by Bun and Node
 import {
+  BACKEND_VERSION,
+  clearProxyTunnelPool,
   httpRequestBuffer,
   normalizeProxyUrl,
+  parseLocalGptSovitsUrls,
   resetLocalGpuProbeCache,
   synthesizeGeminiOnPc,
+  synthesizeWithCascade,
   trySynthesizeLocalGpu,
 } from '../../pc-backend/server.mjs';
 
@@ -32,9 +36,10 @@ async function getUnusedPort(): Promise<number> {
 
 afterEach(() => {
   resetLocalGpuProbeCache();
+  clearProxyTunnelPool();
 });
 
-describe('pc-backend normalizeProxyUrl', () => {
+describe('pc-backend config normalizers', () => {
   it('auto-normalizes bare host:port, :port, bare port, whitespace, and invalid strings', () => {
     expect(normalizeProxyUrl('127.0.0.1:7890')).toBe('http://127.0.0.1:7890');
     expect(normalizeProxyUrl(':7897')).toBe('http://127.0.0.1:7897');
@@ -42,6 +47,14 @@ describe('pc-backend normalizeProxyUrl', () => {
     expect(normalizeProxyUrl(' http://127.0.0.1:7890/ ')).toBe('http://127.0.0.1:7890');
     expect(normalizeProxyUrl('')).toBe('');
     expect(normalizeProxyUrl('not a url://bad')).toBe('');
+  });
+
+  it('parses multiple GPT-SoVITS endpoints (local + 4060 PC) separated by newline or comma', () => {
+    const urls = parseLocalGptSovitsUrls({
+      gptSovitsUrls: '127.0.0.1:9880\nhttp://192.168.1.88:9880/tts, 192.168.1.88:9880',
+    });
+    expect(urls).toEqual(['http://127.0.0.1:9880/tts', 'http://192.168.1.88:9880/tts']);
+    expect(BACKEND_VERSION).toMatch(/^20\d\d\./);
   });
 });
 
@@ -77,8 +90,8 @@ function createMockConnectProxy() {
   return {server, getConnectHits: () => connectHits};
 }
 
-describe('pc-backend HTTP CONNECT proxy tunnel', () => {
-  it('tunnels Content-Length and chunked HTTPS traffic over HTTP CONNECT proxy with bare host:port', async () => {
+describe('pc-backend HTTP CONNECT keep-alive TLS tunnel pool', () => {
+  it('reuses a single CONNECT TLS tunnel across Content-Length and chunked HTTPS requests', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'qingyun-cert-'));
     const keyPath = join(tmpDir, 'key.pem');
     const certPath = join(tmpDir, 'cert.pem');
@@ -118,8 +131,12 @@ describe('pc-backend HTTP CONNECT proxy tunnel', () => {
           res.end(`"echo":${JSON.stringify(body)}}`);
           return;
         }
-        res.writeHead(200, {'Content-Type': 'application/json'});
-        res.end(JSON.stringify({ok: true, path: req.url, body}));
+        const payload = JSON.stringify({ok: true, path: req.url, body});
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        });
+        res.end(payload);
       });
     });
 
@@ -141,6 +158,7 @@ describe('pc-backend HTTP CONNECT proxy tunnel', () => {
       });
 
       expect(res.status).toBe(200);
+      expect(res.reusedTunnel).toBe(false);
       expect(getConnectHits()).toBe(1);
       const json = JSON.parse(res.buffer.toString('utf-8')) as {ok: boolean; path: string; body: string};
       expect(json.ok).toBe(true);
@@ -157,11 +175,13 @@ describe('pc-backend HTTP CONNECT proxy tunnel', () => {
       });
 
       expect(chunkedRes.status).toBe(200);
-      expect(getConnectHits()).toBe(2);
+      expect(chunkedRes.reusedTunnel).toBe(true);
+      expect(getConnectHits()).toBe(1);
       const chunkedJson = JSON.parse(chunkedRes.buffer.toString('utf-8')) as {chunked: boolean; echo: string};
       expect(chunkedJson.chunked).toBe(true);
       expect(JSON.parse(chunkedJson.echo)).toEqual({stream: 'gemini'});
     } finally {
+      clearProxyTunnelPool();
       proxyServer.close();
       targetServer.close();
       rmSync(tmpDir, {recursive: true, force: true});
@@ -169,7 +189,7 @@ describe('pc-backend HTTP CONNECT proxy tunnel', () => {
   });
 });
 
-describe('pc-backend GPU negative cache & Gemini proxy fast-fail', () => {
+describe('pc-backend multi-GPU failover, negative cache, and zero-Edge engineMode', () => {
   it('skips closed local GPU ports on subsequent requests via 60s negative cache', async () => {
     const deadGptPort = await getUnusedPort();
     const deadKokoroPort = await getUnusedPort();
@@ -191,7 +211,71 @@ describe('pc-backend GPU negative cache & Gemini proxy fast-fail', () => {
     expect(elapsed2).toBeLessThan(30);
   });
 
-  it('fast-fails Gemini synthesis on unreachable proxy instead of retrying all 3 models', async () => {
+  it('falls through dead local endpoint to 4060 PC GPT-SoVITS endpoint', async () => {
+    const deadPort = await getUnusedPort();
+    const fakeWav = Buffer.concat([Buffer.from('RIFF....WAVE', 'ascii'), Buffer.alloc(160, 1)]);
+    const gpu4060Server = http.createServer((req, res) => {
+      if (req.url === '/tts' && req.method === 'POST') {
+        res.writeHead(200, {'Content-Type': 'audio/wav'});
+        res.end(fakeWav);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      await new Promise<void>((r) => gpu4060Server.listen(0, '127.0.0.1', () => r()));
+      const gpuPort = (gpu4060Server.address() as net.AddressInfo).port;
+      const cfg = {
+        engineMode: 'local-only',
+        gptSovitsUrls: `http://127.0.0.1:${deadPort}/tts\nhttp://127.0.0.1:${gpuPort}/tts`,
+        kokoroUrl: '',
+      };
+
+      const result = await synthesizeWithCascade({
+        text: '测试主电脑调4060本地模型',
+        cfg,
+        skipCache: true,
+      });
+
+      expect(result.engine).toBe(`gpt-sovits:127.0.0.1:${gpuPort}`);
+      expect(result.buffer.length).toBe(fakeWav.length);
+    } finally {
+      gpu4060Server.close();
+    }
+  });
+
+  it('fast-fails Gemini on unreachable proxy and never falls back to Edge', async () => {
+    const deadProxyPort = await getUnusedPort();
+    const deadGpuPort = await getUnusedPort();
+    const t0 = performance.now();
+    let caught: Error | null = null;
+    try {
+      await synthesizeWithCascade({
+        text: '测试无晓晓兜底',
+        cfg: {
+          engineMode: 'gemini-first',
+          geminiApiKey: 'AIzaDummyTestKey',
+          geminiModel: 'gemini-3.8-flash-lite-tts',
+          httpProxy: `127.0.0.1:${deadProxyPort}`,
+          gptSovitsUrls: `http://127.0.0.1:${deadGpuPort}/tts`,
+          kokoroUrl: '',
+        },
+        skipCache: true,
+      });
+    } catch (err) {
+      caught = err as Error;
+    }
+    const elapsed = performance.now() - t0;
+
+    expect(caught).not.toBeNull();
+    expect(caught?.message).toContain('Gemini 合成失败');
+    expect(caught?.message).toContain('本地模型未启动');
+    expect(elapsed).toBeLessThan(800);
+  });
+
+  it('fast-fails synthesizeGeminiOnPc directly on unreachable proxy', async () => {
     const deadProxyPort = await getUnusedPort();
     const t0 = performance.now();
     let caught: Error | null = null;

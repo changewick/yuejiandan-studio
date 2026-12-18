@@ -64,6 +64,7 @@ exit /b 1
 
 :run_server
 chcp 65001 >nul
+powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 8788 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -eq 'node') { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }" >nul 2>nul
 "%NODE_BIN%" "%~dp0start.mjs"
 if errorlevel 1 (
     echo.

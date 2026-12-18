@@ -1,16 +1,17 @@
 {
-  "pcName": "我的4060主力电脑",
+  "pcName": "我的主后端电脑",
   "tailscaleUrl": "https://your-pc.tailxxxx.ts.net",
+  "engineMode": "gemini-first",
   "geminiApiKey": "",
   "geminiModel": "gemini-3.8-flash-lite-tts",
   "geminiVoice": "Leda",
   "geminiStylePrompt": "年轻温柔、自然松弛的现代中文女声，语速适中，避免播音腔",
-  "httpProxy": "http://127.0.0.1:7897",
+  "httpProxy": "http://127.0.0.1:7890",
   "gptSovitsUrl": "http://127.0.0.1:9880/tts",
+  "gptSovitsUrls": "http://127.0.0.1:9880/tts\nhttp://192.168.1.100:9880/tts",
   "gptSovitsRefAudioPath": "D:/GPT-SoVITS/ref/jok.wav",
   "gptSovitsPromptText": "这里填参考音频对应的那句中文台词",
   "gptSovitsPromptLang": "zh",
   "gptSovitsTextLang": "zh",
-  "kokoroUrl": "http://127.0.0.1:8880/v1/audio/speech",
-  "enableEdgeFallback": true
+  "kokoroUrl": "http://127.0.0.1:8880/v1/audio/speech"
 }
