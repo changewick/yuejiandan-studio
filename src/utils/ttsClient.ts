@@ -855,7 +855,7 @@ export async function synthesizeGptSovits(params: {
       continue;
     }
 
-    const timeoutMs = hasBackup ? 8000 : 15000;
+    const timeoutMs = hasBackup ? 9000 : 20000;
     const timed = createCombinedTimedSignal(params.signal, timeoutMs);
     const t0 = performance.now();
 
@@ -895,7 +895,7 @@ export async function synthesizeGptSovits(params: {
       }
       if (timed.didTimeout()) {
         failedLabels.push(candidate.label);
-        lastErrorMessage = `${candidate.label} 连接超时`;
+        lastErrorMessage = `${candidate.label} 连接超时（请确认手机与电脑已开 Tailscale 且电脑黑窗后端运行中，可点设置「一键检测连接」查看延迟）`;
         pcCooldownUntil.set(candidate.slot, Date.now() + PC_COOLDOWN_MS);
         continue;
       }
@@ -985,11 +985,15 @@ export async function probeLocalBackendHealth(
         ok?: boolean;
         engine?: string;
         cacheCount?: number;
+        lastGeminiError?: string;
       };
       const cacheNote = typeof data.cacheCount === 'number' ? ` · 硬盘已缓存 ${data.cacheCount} 段` : '';
+      const geminiErrNote = data.lastGeminiError
+        ? ` · ⚠️ Gemini: ${String(data.lastGeminiError).slice(0, 42)}`
+        : '';
       return {
         ok: data.ok !== false,
-        message: `🟢 在线 (${ms}ms · ${data.engine || '就绪'}${cacheNote})`,
+        message: `🟢 在线 (${ms}ms · ${data.engine || '就绪'}${cacheNote}${geminiErrNote})`,
       };
     } finally {
       clearTimeout(timer);
