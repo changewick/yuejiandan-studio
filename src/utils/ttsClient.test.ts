@@ -7,10 +7,13 @@ import {
 import {
   base64AudioToWavBlob,
   fetchGeminiVoiceLibrary,
+  getOrderedPcEndpoints,
   isAbortError,
   isChineseMandarinVoice,
+  isPcCoolingDown,
   RateLimitError,
   resetGeminiModelResolutionCache,
+  resetPcFailoverCooldowns,
   resolveGptSovitsUrl,
   synthesizeGeminiDirect,
   synthesizeGptSovits,
@@ -21,6 +24,7 @@ const originalFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = originalFetch;
   resetGeminiModelResolutionCache();
+  resetPcFailoverCooldowns();
 });
 
 describe('voices & models defaults', () => {
@@ -273,6 +277,8 @@ describe('synthesizeGptSovits local model interface', () => {
       scriptMode: true,
       config: {
         endpointUrl: 'https://my-4060.ts.net/tts',
+        secondaryEndpointUrl: '',
+        activePc: 'auto',
         refAudioPath: 'D:/GPT-SoVITS/ref/jok.wav',
         promptText: '参考音频台词',
         promptLang: 'zh',
@@ -285,5 +291,83 @@ describe('synthesizeGptSovits local model interface', () => {
     expect(capturedBody?.prompt_text).toBe('参考音频台词');
     expect(String(capturedBody?.text)).not.toContain('轻笑');
     expect(blob.type).toBe('audio/wav');
+  });
+
+  it('orders dual-PC Tailscale candidates properly for auto, pc1, pc2, and PC 2-only configs', () => {
+    const bothConfig = {
+      endpointUrl: 'https://pc1.tailxxxx.ts.net',
+      secondaryEndpointUrl: 'https://pc2.tailxxxx.ts.net',
+      activePc: 'auto' as const,
+      refAudioPath: '',
+      promptText: '',
+      promptLang: 'zh' as const,
+      textLang: 'zh' as const,
+    };
+
+    expect(getOrderedPcEndpoints(bothConfig).map((c) => c.slot)).toEqual(['pc1', 'pc2']);
+    expect(
+      getOrderedPcEndpoints({...bothConfig, activePc: 'pc1'}).map((c) => c.slot),
+    ).toEqual(['pc1', 'pc2']);
+    expect(
+      getOrderedPcEndpoints({...bothConfig, activePc: 'pc2'}).map((c) => c.slot),
+    ).toEqual(['pc2', 'pc1']);
+
+    const pc2OnlyConfig = {
+      ...bothConfig,
+      endpointUrl: '',
+      activePc: 'auto' as const,
+    };
+    expect(getOrderedPcEndpoints(pc2OnlyConfig).map((c) => c.slot)).toEqual(['pc2']);
+  });
+
+  it('automatically fails over from offline PC 1 (502) to healthy PC 2 and puts PC 1 on cooldown', async () => {
+    const hitUrls: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      hitUrls.push(url);
+      if (url.includes('pc1.tailxxxx.ts.net')) {
+        return new Response('PC 1 offline', {status: 502});
+      }
+      return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x64]), {
+        status: 200,
+        headers: {'Content-Type': 'audio/mpeg'},
+      });
+    }) as typeof fetch;
+
+    const config = {
+      endpointUrl: 'https://pc1.tailxxxx.ts.net',
+      secondaryEndpointUrl: 'https://pc2.tailxxxx.ts.net',
+      activePc: 'auto' as const,
+      refAudioPath: '',
+      promptText: '',
+      promptLang: 'zh' as const,
+      textLang: 'zh' as const,
+    };
+
+    const res1 = await synthesizeGptSovits({
+      text: '双电脑自动接力第一句。',
+      scriptMode: false,
+      config,
+    });
+
+    expect(res1.type).toBe('audio/mpeg');
+    expect(hitUrls).toEqual([
+      'https://pc1.tailxxxx.ts.net/tts',
+      'https://pc2.tailxxxx.ts.net/tts',
+    ]);
+    expect(isPcCoolingDown('pc1')).toBe(true);
+    expect(isPcCoolingDown('pc2')).toBe(false);
+
+    // Subsequent call skips cooling-down PC 1 and goes straight to PC 2
+    hitUrls.length = 0;
+    const res2 = await synthesizeGptSovits({
+      text: '双电脑自动接力第二句。',
+      scriptMode: false,
+      config,
+    });
+
+    expect(res2.type).toBe('audio/mpeg');
+    expect(hitUrls).toEqual(['https://pc2.tailxxxx.ts.net/tts']);
   });
 });

@@ -1021,12 +1021,16 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
+export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
   const effectiveTailscale = cfg.tailscaleUrl || detectedTailscaleUrl;
-  const bindUrl = effectiveTailscale
-    ? `${APP_URL}?bindLocal=${encodeURIComponent(effectiveTailscale)}`
+  const pc1BindUrl = effectiveTailscale
+    ? `${APP_URL}?bindLocal=${encodeURIComponent(effectiveTailscale)}&slot=pc1`
     : '';
-  const qrSvg = bindUrl ? renderQrSvg(bindUrl, 190) : '';
+  const pc2BindUrl = effectiveTailscale
+    ? `${APP_URL}?bindLocal=${encodeURIComponent(effectiveTailscale)}&slot=pc2`
+    : '';
+  const qrPc1Svg = pc1BindUrl ? renderQrSvg(pc1BindUrl, 178) : '';
+  const qrPc2Svg = pc2BindUrl ? renderQrSvg(pc2BindUrl, 178) : '';
   const mb = (cacheStats.bytes / (1024 * 1024)).toFixed(1);
 
   return `<!doctype html>
@@ -1034,7 +1038,7 @@ function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>清韵听书 · 电脑极速代理与缓存控制台</title>
+  <title>清韵听书 · 双电脑极速代理与缓存控制台</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Microsoft YaHei", sans-serif; background: #FAF8F3; color: #1F1D1A; margin: 0; padding: 24px 16px 60px; }
     .wrap { max-width: 780px; margin: 0 auto; }
@@ -1053,23 +1057,24 @@ function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
     .btn.sec { background: #EFE9DD; color: #1F1D1A; }
     .code { background: #F2EFE7; padding: 10px 12px; border-radius: 10px; font-family: Consolas, monospace; font-size: 12px; word-break: break-all; }
     .status-msg { font-size: 13px; font-weight: 600; margin-left: 10px; }
+    .qr-card { border: 1px solid #E5DFD2; background: #FAF8F3; border-radius: 14px; padding: 14px; text-align: center; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
       <div>
-        <span class="pill ok">🟢 本机服务已启动 (127.0.0.1:${activePort})</span>
+        <span class="pill ok">🟢 本机后端已开端口 127.0.0.1:${activePort}（普通电脑 &amp; 4060 电脑通用）</span>
         <span class="pill ${cfg.geminiApiKey ? 'ok' : 'warn'}">${cfg.geminiApiKey ? '⚡ Gemini 代理预合成已就绪' : '🔑 待填写 Gemini API Key'}</span>
-        <span class="pill ${gpuStatus.ready ? 'ok' : 'warn'}">${gpuStatus.ready ? `🚀 4060 显卡已就绪 (${gpuStatus.type})` : '🛡️ 晓晓兜底已就绪 (未开显卡自动接力)'}</span>
+        <span class="pill ${gpuStatus.ready ? 'ok' : 'warn'}">${gpuStatus.ready ? `🚀 本机显卡模型已就绪 (${gpuStatus.type})` : '🛡️ 内置晓晓兜底已就绪（无需显卡照样跑）'}</span>
         <span class="pill ok">💾 硬盘缓存：${cacheStats.count} 段 (${mb} MB) · 队列剩余 ${prefetchQueue.length}</span>
       </div>
-      <h1>清韵听书 · 电脑全能语音后端控制台 (${escapeHtml(cfg.pcName)})</h1>
-      <p>自动接力顺序：<strong>① 电脑代理 Gemini 3.8 Lite（后台整篇预合成存硬盘）➔ ② 本地 4060 GPT-SoVITS ➔ ③ 内置晓晓兜底</strong>。以下配置全部仅保存在你电脑本地 <code>config.json</code>，绝不上传任何云端。</p>
+      <h1>清韵听书 · 双电脑通用语音后端控制台 (${escapeHtml(cfg.pcName)})</h1>
+      <p>任何 Windows 电脑（不管有没有 4060 显卡）打开本程序都会在本机开启 <strong>${activePort} 端口</strong> 独立服务。两台电脑分别运行后各自拥有自己的 Tailscale 网址，在手机端自由切换、自动接力！接力顺序：<strong>① Gemini 代理预合成存硬盘 ➔ ② 本地 GPT-SoVITS（若本机开启）➔ ③ 内置晓晓兜底</strong>。</p>
     </div>
 
     <form class="card" id="cfgForm">
-      <h2>1. 电脑端核心参数配置（填完点保存立即生效）</h2>
+      <h2>1. 本机参数配置（填完点保存立即写入本机 config.json）</h2>
       <div class="grid">
         <div class="field">
           <label>Gemini 免费 API Key（AIza...）</label>
@@ -1105,20 +1110,20 @@ function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
 
       <div class="grid">
         <div class="field">
-          <label>Tailscale 永久 HTTPS 网址（手机端连接地址）</label>
+          <label>这台电脑的 Tailscale 永久 HTTPS 网址</label>
           <input name="tailscaleUrl" placeholder="例如 https://my-pc.tailxxxx.ts.net" value="${escapeHtml(effectiveTailscale)}" />
-          <div class="hint">在电脑终端执行一次 <code>tailscale serve --bg ${activePort}</code> 即可永久开启 HTTPS！</div>
+          <div class="hint">在终端执行一次 <code>tailscale serve --bg ${activePort}</code> 即把本机 ${activePort} 端口映射成永久 HTTPS！</div>
         </div>
         <div class="field">
-          <label>4060 本地 GPT-SoVITS 接口（默认 9880）</label>
+          <label>可选：本机 GPT-SoVITS 显卡接口（默认 9880，普通电脑没装可忽略）</label>
           <input name="gptSovitsUrl" value="${escapeHtml(cfg.gptSovitsUrl)}" />
         </div>
         <div class="field">
-          <label>GPT-SoVITS 参考音频路径（选填）</label>
+          <label>可选：GPT-SoVITS 参考音频路径（仅显卡模型需要）</label>
           <input name="gptSovitsRefAudioPath" placeholder="例如 D:/GPT-SoVITS/ref/jok.wav" value="${escapeHtml(cfg.gptSovitsRefAudioPath)}" />
         </div>
         <div class="field">
-          <label>GPT-SoVITS 参考台词（选填）</label>
+          <label>可选：GPT-SoVITS 参考台词（仅显卡模型需要）</label>
           <input name="gptSovitsPromptText" placeholder="填写参考音频里说的那句话" value="${escapeHtml(cfg.gptSovitsPromptText)}" />
         </div>
       </div>
@@ -1132,16 +1137,22 @@ function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
     </form>
 
     <div class="card">
-      <h2>2. Tailscale 永久连接手机指南（一次配好永久有效）</h2>
-      <p>① 电脑和 iPhone 都安装并登录同一个 <strong>Tailscale</strong> 账号；</p>
-      <p>② 在电脑终端（PowerShell / CMD）里执行下面这一行命令（只需执行一次，以后开机自动生效）：</p>
+      <h2>2. Tailscale 双电脑永久连接手机指南（两台电脑都各自执行一遍）</h2>
+      <p>① 两台电脑和 iPhone 都登录同一个 <strong>Tailscale</strong> 账号；</p>
+      <p>② 分别在每台电脑的终端（PowerShell / CMD）里执行下面这一行命令（把各自本机的 ${activePort} 端口映射为永久 HTTPS）：</p>
       <div class="code">tailscale serve --bg ${activePort}</div>
-      <p style="margin-top:10px;">③ 把上面生成的 <code>https://你的电脑名.tailxxxx.ts.net</code> 填入手机「清韵听书」➔ 设置 ➔ <strong>模式二（电脑极速后端 / 本地 GPT-SoVITS）</strong> 即可！</p>
+      <p style="margin-top:10px;">③ 把这台电脑的 <code>${escapeHtml(effectiveTailscale || 'https://这台电脑名.tailxxxx.ts.net')}</code> 填入手机「清韵听书」➔ 设置 ➔ <strong>模式二（双电脑后端）</strong> 的 <strong>「电脑 1」</strong> 或 <strong>「电脑 2」</strong> 框里，或直接扫下方对应二维码：</p>
       ${
-        qrSvg
-          ? `<div style="margin-top:14px; text-align:center;">
-               <div style="font-size:13px; font-weight:600; color:#8C4A32; margin-bottom:8px;">📱 或者直接扫码把 Tailscale 网址一键填进手机 App</div>
-               <div style="display:inline-block; padding:10px; background:#FFF; border:1px solid #E5DFD2; border-radius:12px;">${qrSvg}</div>
+        qrPc1Svg && qrPc2Svg
+          ? `<div class="grid" style="margin-top:14px;">
+               <div class="qr-card">
+                 <div style="font-size:13px; font-weight:600; color:#8C4A32; margin-bottom:8px;">📱 扫码将这台电脑绑定为【电脑 1（主力机）】</div>
+                 <div style="display:inline-block; padding:8px; background:#FFF; border:1px solid #E5DFD2; border-radius:12px;">${qrPc1Svg}</div>
+               </div>
+               <div class="qr-card">
+                 <div style="font-size:13px; font-weight:600; color:#8C4A32; margin-bottom:8px;">📱 扫码将这台电脑绑定为【电脑 2（备用机）】</div>
+                 <div style="display:inline-block; padding:8px; background:#FFF; border:1px solid #E5DFD2; border-radius:12px;">${qrPc2Svg}</div>
+               </div>
              </div>`
           : ''
       }

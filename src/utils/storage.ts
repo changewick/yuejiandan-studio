@@ -5,6 +5,7 @@ import {
   GEMINI_TTS_MODELS,
 } from '../data/voices';
 import type {
+  ActivePcSlot,
   BookDocument,
   ExtendedVoiceItem,
   GptSovitsLang,
@@ -80,6 +81,8 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   },
   customLocalTts: {
     endpointUrl: '',
+    secondaryEndpointUrl: '',
+    activePc: 'auto',
     refAudioPath: '',
     promptText: '',
     promptLang: 'zh',
@@ -350,7 +353,7 @@ export function loadSettings(): ReaderSettings {
     const parsed = JSON.parse(raw) as Partial<ReaderSettings> & {
       geminiApiKey?: string;
       geminiModel?: string;
-      backends?: {pc1?: {endpointUrl?: string}};
+      backends?: {pc1?: {endpointUrl?: string}; pc2?: {endpointUrl?: string}};
     };
 
     // Recover API key from current or any older snapshot
@@ -370,20 +373,41 @@ export function loadSettings(): ReaderSettings {
       }
     }
 
-    // Recover GPT-SoVITS config from current or older v5 snapshot
+    // Recover GPT-SoVITS / PC endpoints from current or older snapshots
     let recoveredLocal = parsed.customLocalTts;
-    if (!recoveredLocal?.endpointUrl) {
+    if (!recoveredLocal?.endpointUrl && !recoveredLocal?.secondaryEndpointUrl) {
       for (const snap of legacySnapshots) {
         const cl = snap.customLocalTts as ReaderSettings['customLocalTts'] | undefined;
-        if (cl?.endpointUrl) {
+        if (cl?.endpointUrl || cl?.secondaryEndpointUrl) {
           recoveredLocal = cl;
           break;
         }
       }
     }
 
-    const fallbackPcUrl = parsed.backends?.pc1?.endpointUrl?.trim() ?? '';
-    const resolvedEndpointUrl = (recoveredLocal?.endpointUrl ?? fallbackPcUrl).trim();
+    let fallbackPc1Url = parsed.backends?.pc1?.endpointUrl?.trim() ?? '';
+    let fallbackPc2Url = parsed.backends?.pc2?.endpointUrl?.trim() ?? '';
+    if (!fallbackPc1Url || !fallbackPc2Url) {
+      for (const snap of legacySnapshots) {
+        const b = snap.backends as
+          | {pc1?: {endpointUrl?: string}; pc2?: {endpointUrl?: string}}
+          | undefined;
+        if (!fallbackPc1Url && b?.pc1?.endpointUrl) {
+          fallbackPc1Url = b.pc1.endpointUrl.trim();
+        }
+        if (!fallbackPc2Url && b?.pc2?.endpointUrl) {
+          fallbackPc2Url = b.pc2.endpointUrl.trim();
+        }
+      }
+    }
+
+    const resolvedEndpointUrl = (recoveredLocal?.endpointUrl ?? fallbackPc1Url).trim();
+    const resolvedSecondaryUrl = (recoveredLocal?.secondaryEndpointUrl ?? fallbackPc2Url).trim();
+
+    const validActivePcs: ActivePcSlot[] = ['auto', 'pc1', 'pc2'];
+    const activePc: ActivePcSlot = validActivePcs.includes(recoveredLocal?.activePc as ActivePcSlot)
+      ? (recoveredLocal!.activePc as ActivePcSlot)
+      : 'auto';
 
     const validMode: TtsEngineMode =
       parsed.ttsMode === 'gptsovits' ? 'gptsovits' : 'gemini';
@@ -436,6 +460,8 @@ export function loadSettings(): ReaderSettings {
       },
       customLocalTts: {
         endpointUrl: resolvedEndpointUrl,
+        secondaryEndpointUrl: resolvedSecondaryUrl,
+        activePc,
         refAudioPath: (recoveredLocal?.refAudioPath ?? '').trim(),
         promptText: (recoveredLocal?.promptText ?? '').trim(),
         promptLang,
@@ -486,25 +512,31 @@ export function consumeLocalEndpointBinding(
     const rawUrl = params.get('bindLocal')?.trim();
     if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
 
+    const slotParam = params.get('slot')?.trim() === 'pc2' ? 'pc2' : 'pc1';
     const cleanUrl = rawUrl.replace(/\/+$/, '');
     const nextSettings: ReaderSettings = {
       ...currentSettings,
       ttsMode: 'gptsovits',
       customLocalTts: {
         ...currentSettings.customLocalTts,
-        endpointUrl: cleanUrl,
+        activePc: slotParam,
+        ...(slotParam === 'pc2'
+          ? {secondaryEndpointUrl: cleanUrl}
+          : {endpointUrl: cleanUrl}),
       },
     };
 
     params.delete('bindLocal');
+    params.delete('slot');
     const nextQuery = params.toString();
     const cleanBrowserUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
     window.history.replaceState({}, '', cleanBrowserUrl);
     saveSettings(nextSettings);
 
+    const slotLabel = slotParam === 'pc2' ? '电脑 2（备用机）' : '电脑 1（主力机）';
     return {
       nextSettings,
-      message: '已绑定你的 Tailscale 电脑极速后端，现在可直接畅听！',
+      message: `已绑定你的 Tailscale「${slotLabel}」极速后端，现在可直接畅听！`,
     };
   } catch {
     return null;

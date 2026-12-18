@@ -64,7 +64,10 @@ const MAX_AUTO_429_RETRIES = 4;
 
 export function isEngineConfigured(s: ReaderSettings): boolean {
   if (s.ttsMode === 'gptsovits') {
-    return s.customLocalTts.endpointUrl.trim().length > 0;
+    return (
+      s.customLocalTts.endpointUrl.trim().length > 0 ||
+      s.customLocalTts.secondaryEndpointUrl.trim().length > 0
+    );
   }
   return s.geminiDirect.apiKey.trim().length > 0;
 }
@@ -81,8 +84,8 @@ function computeSynthesisCacheKey(
 ): string {
   if (s.ttsMode === 'gptsovits') {
     return buildAudioCacheKey({
-      engine: `gptsovits:${s.customLocalTts.endpointUrl.trim()}`,
-      voiceId: `${s.customLocalTts.refAudioPath.trim()}|${s.customLocalTts.textLang}|script:${effectiveScriptMode ? '1' : '0'}`,
+      engine: `pc-backend:${s.geminiDirect.model}`,
+      voiceId: `${s.geminiDirect.prebuiltVoice}|${s.customLocalTts.refAudioPath.trim()}|${s.customLocalTts.textLang}|script:${effectiveScriptMode ? '1' : '0'}`,
       rate: 1.0,
       pitch: 0,
       text: rawText,
@@ -358,6 +361,8 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     settings.geminiDirect.prebuiltVoice,
     settings.geminiDirect.stylePrompt,
     settings.customLocalTts.endpointUrl,
+    settings.customLocalTts.secondaryEndpointUrl,
+    settings.customLocalTts.activePc,
     settings.customLocalTts.refAudioPath,
   ]);
 
@@ -520,7 +525,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           .filter(Boolean);
         if (upcomingTexts.length > 0) {
           triggerPcBackgroundPrefetch({
-            endpointUrl: currentSettings.customLocalTts.endpointUrl,
+            config: currentSettings.customLocalTts,
             texts: upcomingTexts,
             geminiVoice: currentSettings.geminiDirect.prebuiltVoice,
             geminiModel: currentSettings.geminiDirect.model,

@@ -13,6 +13,8 @@ export type GeminiTtsModel =
 
 export type GptSovitsLang = 'zh' | 'yue' | 'en' | 'auto';
 
+export type ActivePcSlot = 'auto' | 'pc1' | 'pc2';
+
 export interface GeminiPrebuiltVoiceMeta {
   id: string;
   label: string;
@@ -71,8 +73,12 @@ export interface GeminiDirectConfig {
 }
 
 export interface CustomLocalTtsConfig {
-  /** Custom GPT-SoVITS /tts endpoint URL (e.g. https://your-4060.ts.net/tts) */
+  /** PC 1 (primary) Tailscale HTTPS endpoint or GPT-SoVITS /tts endpoint URL */
   endpointUrl: string;
+  /** PC 2 (secondary backup Windows PC) Tailscale HTTPS endpoint URL */
+  secondaryEndpointUrl: string;
+  /** Active PC selection: 'auto' (PC 1 -> PC 2 failover), 'pc1', or 'pc2' */
+  activePc: ActivePcSlot;
   /** Reference audio file path on the GPT-SoVITS server (ref_audio_path) */
   refAudioPath: string;
   /** Reference transcript matching the reference audio (prompt_text) */
