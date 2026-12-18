@@ -9,6 +9,7 @@ import React, {
 import {
   AlertCircle,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ExternalLink,
@@ -80,6 +81,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('engine');
   const [importSheetOpen, setImportSheetOpen] = useState(false);
+  const [bindToast, setBindToast] = useState<string | null>(null);
 
   const [isHydratingBook, setIsHydratingBook] = useState(false);
   const [isInIframe] = useState<boolean>(() => {
@@ -107,7 +109,11 @@ export default function App() {
     const bound = consumeLocalEndpointBinding(settings);
     if (bound) {
       setSettings(bound.nextSettings);
+      setBindToast(bound.message);
+      const timer = window.setTimeout(() => setBindToast(null), 5500);
+      return () => window.clearTimeout(timer);
     }
+    return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -469,13 +475,17 @@ export default function App() {
   const engineConfigured = isEngineConfigured(settings);
   const currentVoiceTitle =
     settings.ttsMode === 'gptsovits'
-      ? '本地 GPT-SoVITS'
+      ? settings.customLocalTts.activePc === 'pc2'
+        ? '电脑 2（备机）'
+        : settings.customLocalTts.activePc === 'pc1'
+          ? '电脑 1（主机）'
+          : '双电脑后端'
       : settings.geminiDirect.voiceDisplayName || settings.geminiDirect.prebuiltVoice;
   const currentEngineSub =
     settings.ttsMode === 'gptsovits'
       ? engineConfigured
-        ? '本地专属克隆模型'
-        : '点此配置本地接口'
+        ? `智能双机接力 · ${settings.geminiDirect.voiceDisplayName || settings.geminiDirect.prebuiltVoice}`
+        : '点此填入电脑 1 / 电脑 2 网址'
       : engineConfigured
         ? settings.geminiDirect.model === 'gemini-3.8-flash-lite-tts'
           ? 'Gemini 3.8 Lite · 极速免费'
@@ -596,20 +606,40 @@ export default function App() {
         </button>
       )}
 
-      {/* Calm Auto-Buffer Toast when Gemini Free Tier paces RPM on long texts */}
-      {audio.rateLimitNotice && (
-        <div className="pointer-events-none fixed top-16 right-0 left-0 z-40 mx-auto max-w-md px-4">
-          <div
-            className="pointer-events-auto flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium shadow-md"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              color: 'var(--text-primary)',
-              border: '1px solid var(--accent)',
-            }}
-          >
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin" style={{color: 'var(--accent)'}} />
-            <span>{audio.rateLimitNotice}</span>
-          </div>
+      {/* Floating Toasts: Tailscale QR Binding & Auto-Buffer */}
+      {(bindToast || audio.rateLimitNotice) && (
+        <div className="pointer-events-none fixed top-16 right-0 left-0 z-40 mx-auto flex max-w-md flex-col gap-2 px-4">
+          {bindToast && (
+            <div
+              className="pointer-events-auto flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium shadow-lg"
+              style={{
+                backgroundColor: '#176b3a',
+                color: '#ffffff',
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{bindToast}</span>
+              </div>
+              <button type="button" onClick={() => setBindToast(null)} aria-label="关闭提示">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {audio.rateLimitNotice && (
+            <div
+              className="pointer-events-auto flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium shadow-md"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--accent)',
+              }}
+            >
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" style={{color: 'var(--accent)'}} />
+              <span>{audio.rateLimitNotice}</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -679,12 +709,12 @@ export default function App() {
                 <Zap className="h-4 w-4 shrink-0" style={{color: 'var(--accent)'}} />
                 <span>
                   {settings.ttsMode === 'gptsovits'
-                    ? '尚未填写本地 GPT-SoVITS 接口地址'
+                    ? '尚未填写双电脑后端 / Tailscale 地址'
                     : '一步填入免费 Gemini API Key 即可极速听书'}
                 </span>
               </div>
               <p className="mt-0.5 text-[11px]" style={{color: 'var(--text-secondary)'}}>
-                默认启用最快的 Gemini 3.8 Flash-Lite 免费模型，也随时可切回本地 GPT-SoVITS 接口
+                默认启用最快的 Gemini 3.8 Flash-Lite 免费模型，也可随时切到双电脑 Tailscale 接力模式
               </p>
             </div>
             <span

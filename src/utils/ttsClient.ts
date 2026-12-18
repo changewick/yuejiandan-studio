@@ -22,7 +22,7 @@ export class MissingEngineConfigError extends Error {
   constructor(mode: 'gemini' | 'gptsovits' = 'gemini') {
     super(
       mode === 'gptsovits'
-        ? '尚未填写本地 GPT-SoVITS 接口地址：请点右上角「设置 → 语音引擎」填入你的 /tts 接口地址，或切回「Gemini 极速免费模型」。'
+        ? '尚未填写双电脑后端 / GPT-SoVITS 地址：请点右上角「设置 → 语音引擎」填入 Tailscale 网址，或切回「Gemini 极速免费模型」。'
         : '请先点右上角「设置 → 语音引擎」，填入你的免费 Gemini API Key（AIza... 仅保存在本机浏览器）。',
     );
     this.name = 'MissingEngineConfigError';
@@ -686,6 +686,99 @@ export function resolveGptSovitsUrl(rawEndpoint: string): string {
   }
 }
 
+const PC_COOLDOWN_MS = 45_000;
+const pcCooldownUntil = new Map<'pc1' | 'pc2', number>();
+
+export function resetPcFailoverCooldowns(slot?: 'pc1' | 'pc2'): void {
+  if (slot) {
+    pcCooldownUntil.delete(slot);
+  } else {
+    pcCooldownUntil.clear();
+  }
+}
+
+export function isPcCoolingDown(slot: 'pc1' | 'pc2', now = Date.now()): boolean {
+  const until = pcCooldownUntil.get(slot);
+  if (!until) return false;
+  if (now >= until) {
+    pcCooldownUntil.delete(slot);
+    return false;
+  }
+  return true;
+}
+
+export interface PcEndpointCandidate {
+  slot: 'pc1' | 'pc2';
+  label: string;
+  url: string;
+}
+
+export function getOrderedPcEndpoints(config: CustomLocalTtsConfig): PcEndpointCandidate[] {
+  const candidateMap: Record<'pc1' | 'pc2', PcEndpointCandidate> = {
+    pc1: {slot: 'pc1', label: '电脑 1', url: (config.endpointUrl || '').trim()},
+    pc2: {slot: 'pc2', label: '电脑 2', url: (config.secondaryEndpointUrl || '').trim()},
+  };
+
+  const slotOrder: Array<'pc1' | 'pc2'> =
+    config.activePc === 'pc2' ? ['pc2', 'pc1'] : ['pc1', 'pc2'];
+
+  const configured = slotOrder
+    .map((slot) => candidateMap[slot])
+    .filter((item) => item.url.length > 0);
+
+  if (configured.length <= 1) {
+    return configured;
+  }
+
+  const now = Date.now();
+  const healthy: PcEndpointCandidate[] = [];
+  const cooling: PcEndpointCandidate[] = [];
+  for (const item of configured) {
+    if (isPcCoolingDown(item.slot, now)) {
+      cooling.push(item);
+    } else {
+      healthy.push(item);
+    }
+  }
+  return [...healthy, ...cooling];
+}
+
+function createCombinedTimedSignal(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): {signal: AbortSignal; didTimeout: () => boolean; cleanup: () => void} {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onCallerAbort = () => {
+    clearTimeout(timer);
+    controller.abort();
+  };
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, {once: true});
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
 export async function synthesizeGptSovits(params: {
   text: string;
   scriptMode: boolean;
@@ -701,20 +794,9 @@ export async function synthesizeGptSovits(params: {
     throw createAbortError();
   }
 
-  const targetUrl = resolveGptSovitsUrl(params.config.endpointUrl);
-  if (!targetUrl) {
+  const candidates = getOrderedPcEndpoints(params.config);
+  if (candidates.length === 0) {
     throw new MissingEngineConfigError('gptsovits');
-  }
-
-  if (
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:' &&
-    targetUrl.startsWith('http://') &&
-    !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(targetUrl)
-  ) {
-    throw new Error(
-      'Safari 不允许从 HTTPS 网页直接请求 http:// 局域网地址，请使用 Tailscale HTTPS（https://你的电脑名.tailxxxx.ts.net）。',
-    );
   }
 
   let cleanText = params.text.trim();
@@ -749,42 +831,99 @@ export async function synthesizeGptSovits(params: {
       : {}),
   };
 
-  const t0 = performance.now();
-  let res: Response;
-  try {
-    res = await fetch(targetUrl, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-      signal: params.signal,
-    });
-  } catch (err) {
-    if (params.signal?.aborted || isAbortError(err)) {
+  const failedLabels: string[] = [];
+  let lastErrorMessage = '';
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (params.signal?.aborted) {
       throw createAbortError();
     }
+
+    const candidate = candidates[i];
+    const hasBackup = i + 1 < candidates.length;
+    const targetUrl = resolveGptSovitsUrl(candidate.url);
+
+    if (
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'https:' &&
+      targetUrl.startsWith('http://') &&
+      !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(targetUrl)
+    ) {
+      failedLabels.push(candidate.label);
+      lastErrorMessage = `Safari 不允许从 HTTPS 网页直接请求 ${candidate.label} 的 http:// 地址，请使用 Tailscale HTTPS（https://...ts.net）。`;
+      pcCooldownUntil.set(candidate.slot, Date.now() + PC_COOLDOWN_MS);
+      continue;
+    }
+
+    const timeoutMs = hasBackup ? 8000 : 15000;
+    const timed = createCombinedTimedSignal(params.signal, timeoutMs);
+    const t0 = performance.now();
+
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+        signal: timed.signal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(
+          `${candidate.label} 返回错误 (${res.status})：${errText.slice(0, 100) || '请检查电脑端服务状态'}`,
+        );
+      }
+
+      const rawBlob = await res.blob();
+      if (params.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (!rawBlob.size) {
+        throw new Error(`${candidate.label} 返回了空音频，请检查电脑控制台日志。`);
+      }
+
+      pcCooldownUntil.delete(candidate.slot);
+      recordTtsNetworkRequest(performance.now() - t0);
+
+      if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
+        return new Blob([rawBlob], {type: 'audio/wav'});
+      }
+      return rawBlob;
+    } catch (err) {
+      if (params.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (timed.didTimeout()) {
+        failedLabels.push(candidate.label);
+        lastErrorMessage = `${candidate.label} 连接超时`;
+        pcCooldownUntil.set(candidate.slot, Date.now() + PC_COOLDOWN_MS);
+        continue;
+      }
+      if (isAbortError(err)) {
+        throw createAbortError();
+      }
+
+      failedLabels.push(candidate.label);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      lastErrorMessage = /load failed|failed to fetch|networkerror|network request failed/i.test(
+        rawMsg,
+      )
+        ? `无法连接${candidate.label}（请确认该电脑已运行后端并开启 Tailscale）`
+        : rawMsg;
+      pcCooldownUntil.set(candidate.slot, Date.now() + PC_COOLDOWN_MS);
+    } finally {
+      timed.cleanup();
+    }
+  }
+
+  if (failedLabels.length > 1) {
     throw new Error(
-      '无法连接电脑后端 / GPT-SoVITS 接口：请确认电脑端已启动、Tailscale 已连上且地址以 https:// 开头。',
+      `已尝试 ${failedLabels.join(' ➔ ')} 均暂未连接：请确认至少一台电脑已启动后端并开启 Tailscale。`,
     );
   }
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(
-      `电脑后端返回错误 (${res.status})：${errText.slice(0, 100) || '请检查电脑端配置与服务状态'}`,
-    );
-  }
-
-  const rawBlob = await res.blob();
-  if (!rawBlob.size) {
-    throw new Error('电脑后端返回了空音频，请检查电脑控制台日志。');
-  }
-
-  recordTtsNetworkRequest(performance.now() - t0);
-
-  if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
-    return new Blob([rawBlob], {type: 'audio/wav'});
-  }
-  return rawBlob;
+  throw new Error(
+    lastErrorMessage || '无法连接电脑后端 / GPT-SoVITS 接口：请确认电脑端已启动且 Tailscale 已连接。',
+  );
 }
 
 /**
@@ -793,13 +932,15 @@ export async function synthesizeGptSovits(params: {
  * Silently ignored if the target is a plain GPT-SoVITS server without /prefetch.
  */
 export function triggerPcBackgroundPrefetch(params: {
-  endpointUrl: string;
+  endpointUrl?: string;
+  config?: CustomLocalTtsConfig;
   texts: string[];
   geminiVoice?: string;
   geminiModel?: GeminiTtsModel;
   stylePrompt?: string;
 }): void {
-  const trimmed = params.endpointUrl.trim();
+  const ordered = params.config ? getOrderedPcEndpoints(params.config) : [];
+  const trimmed = (ordered[0]?.url ?? params.endpointUrl ?? '').trim();
   if (!trimmed || params.texts.length === 0) return;
   try {
     const u = new URL(trimmed);

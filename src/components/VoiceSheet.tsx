@@ -14,9 +14,13 @@ import {
   Zap,
 } from 'lucide-react';
 import {GEMINI_PREBUILT_VOICES} from '../data/voices';
-import type {ExtendedVoiceItem, ReaderSettings} from '../types/reader';
+import type {ActivePcSlot, ExtendedVoiceItem, ReaderSettings} from '../types/reader';
 import {loadExtendedVoices, saveExtendedVoices} from '../utils/storage';
-import {fetchGeminiVoiceLibrary, isChineseMandarinVoice} from '../utils/ttsClient';
+import {
+  fetchGeminiVoiceLibrary,
+  isChineseMandarinVoice,
+  resetPcFailoverCooldowns,
+} from '../utils/ttsClient';
 import {BottomSheet} from './BottomSheet';
 
 interface VoiceSheetProps {
@@ -59,7 +63,17 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
 
   const isGemini = settings.ttsMode === 'gemini';
   const hasGeminiKey = settings.geminiDirect.apiKey.trim().length > 0;
-  const hasGptSovitsUrl = settings.customLocalTts.endpointUrl.trim().length > 0;
+  const hasPc1 = settings.customLocalTts.endpointUrl.trim().length > 0;
+  const hasPc2 = settings.customLocalTts.secondaryEndpointUrl.trim().length > 0;
+  const hasAnyPc = hasPc1 || hasPc2;
+  const pcStatusLabel =
+    hasPc1 && hasPc2
+      ? '双电脑已就绪'
+      : hasPc1
+        ? '已绑电脑 1'
+        : hasPc2
+          ? '已绑电脑 2'
+          : '支持电脑 1 + 电脑 2';
 
   const favoriteSet = useMemo(
     () => new Set(settings.geminiDirect.favoriteVoices),
@@ -164,12 +178,18 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
       subtitle={
         isGemini
           ? `当前：Gemini 极速免费 (${settings.geminiDirect.voiceDisplayName})`
-          : '当前：本地 GPT-SoVITS 专属模型'
+          : `当前：双电脑后端 (${
+              settings.customLocalTts.activePc === 'pc2'
+                ? '优先电脑 2'
+                : settings.customLocalTts.activePc === 'pc1'
+                  ? '优先电脑 1'
+                  : '智能双机接力'
+            })`
       }
       onClose={onClose}
     >
       <div className="space-y-5">
-        {/* Clean 2-Mode Switcher: Gemini Fastest Free vs Local GPT-SoVITS */}
+        {/* Clean 2-Mode Switcher: Gemini Fastest Free vs Dual-PC / Local GPT-SoVITS */}
         <section
           className="rounded-2xl p-3.5"
           style={{
@@ -191,7 +211,7 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
               }}
             >
               <Settings2 className="h-3.5 w-3.5" />
-              <span>配置 Key / 本地接口</span>
+              <span>配置 Key / 双电脑</span>
             </button>
           </div>
 
@@ -233,7 +253,7 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
             >
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <Cpu className="h-3.5 w-3.5 shrink-0" />
-                <span>本地 GPT-SoVITS</span>
+                <span>双电脑后端 / 本地</span>
               </div>
               <span
                 className="mt-0.5 text-[10px]"
@@ -242,7 +262,7 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
                   opacity: !isGemini ? 0.92 : 1,
                 }}
               >
-                {hasGptSovitsUrl ? '已填本地 /tts 接口' : '保留专属 4060 本地接口'}
+                {pcStatusLabel}
               </span>
             </button>
           </div>
@@ -642,7 +662,7 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
             )}
           </section>
         ) : (
-          /* Mode 2: Local GPT-SoVITS Summary Card */
+          /* Mode 2: Dual-PC 1-Tap Switcher + Local GPT-SoVITS Summary Card */
           <section
             className="space-y-3 rounded-2xl p-4"
             style={{
@@ -651,21 +671,63 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
             }}
           >
             <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold">本地 GPT-SoVITS 专属模型</span>
+              <span className="text-sm font-semibold">双电脑后端切换（自动无感接力）</span>
               <span
                 className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
                 style={{
-                  backgroundColor: hasGptSovitsUrl ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                  color: hasGptSovitsUrl ? 'var(--accent)' : 'var(--text-muted)',
+                  backgroundColor: hasAnyPc ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                  color: hasAnyPc ? 'var(--accent)' : 'var(--text-muted)',
                 }}
               >
-                {hasGptSovitsUrl ? '已配置接口' : '待填写接口地址'}
+                {pcStatusLabel}
               </span>
+            </div>
+
+            {/* 1-tap PC slot switcher */}
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  {id: 'auto', label: '智能双机'},
+                  {id: 'pc1', label: '电脑 1'},
+                  {id: 'pc2', label: '电脑 2'},
+                ] as Array<{id: ActivePcSlot; label: string}>
+              ).map((slot) => {
+                const selected = settings.customLocalTts.activePc === slot.id;
+                return (
+                  <button
+                    key={slot.id}
+                    type="button"
+                    onClick={() => {
+                      resetPcFailoverCooldowns();
+                      onUpdate({
+                        customLocalTts: {
+                          ...settings.customLocalTts,
+                          activePc: slot.id,
+                        },
+                      });
+                    }}
+                    className="min-h-[36px] rounded-xl text-xs font-semibold active:scale-[0.98]"
+                    style={{
+                      backgroundColor: selected ? 'var(--accent)' : 'var(--bg-elevated)',
+                      color: selected ? 'var(--accent-fg)' : 'var(--text-primary)',
+                      border: selected
+                        ? '1px solid var(--accent)'
+                        : '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    {slot.label}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="space-y-1 text-xs" style={{color: 'var(--text-secondary)'}}>
               <p className="truncate">
-                接口：{settings.customLocalTts.endpointUrl || '尚未填写（例如 https://你的4060地址/tts）'}
+                电脑 1：{settings.customLocalTts.endpointUrl || '尚未填写（主力机 Tailscale 网址）'}
+              </p>
+              <p className="truncate">
+                电脑 2：
+                {settings.customLocalTts.secondaryEndpointUrl || '尚未填写（备用机 Tailscale 网址）'}
               </p>
               {settings.customLocalTts.refAudioPath && (
                 <p className="truncate">参考音频：{settings.customLocalTts.refAudioPath}</p>
@@ -683,10 +745,10 @@ export const VoiceSheet: React.FC<VoiceSheetProps> = ({
                 }}
               >
                 <Settings2 className="h-3.5 w-3.5" />
-                <span>填写 / 修改 GPT-SoVITS 接口参数</span>
+                <span>配置双电脑 / GPT-SoVITS 参数</span>
               </button>
 
-              {hasGptSovitsUrl && (
+              {hasAnyPc && (
                 <button
                   type="button"
                   onClick={() => onPreviewVoice('gptsovits-local')}

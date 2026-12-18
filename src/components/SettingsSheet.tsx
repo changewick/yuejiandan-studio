@@ -21,11 +21,12 @@ import {
   READER_FONTS,
   STYLE_PRESET_CHIPS,
 } from '../data/voices';
-import type {GptSovitsLang, ReaderSettings} from '../types/reader';
+import type {ActivePcSlot, GptSovitsLang, ReaderSettings} from '../types/reader';
 import {clearAudioCache, getAudioCacheStats} from '../utils/audioCache';
 import {
   probeLocalBackendHealth,
   resetGeminiModelResolutionCache,
+  resetPcFailoverCooldowns,
 } from '../utils/ttsClient';
 import {BottomSheet} from './BottomSheet';
 
@@ -71,9 +72,11 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [showApiKeyPlain, setShowApiKeyPlain] = useState(false);
-  const [localProbe, setLocalProbe] = useState<{loading: boolean; message: string}>({
-    loading: false,
-    message: '',
+  const [pcProbes, setPcProbes] = useState<
+    Record<'pc1' | 'pc2', {loading: boolean; message: string}>
+  >({
+    pc1: {loading: false, message: ''},
+    pc2: {loading: false, message: ''},
   });
   const [cacheStats, setCacheStats] = useState<{count: number; bytes: number}>({
     count: 0,
@@ -208,7 +211,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               >
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <Cpu className="h-4 w-4 shrink-0" />
-                  <span>模式二：本地 GPT-SoVITS</span>
+                  <span>模式二：双电脑后端 / GPT-SoVITS</span>
                 </div>
                 <span
                   className="mt-1 text-[11px]"
@@ -217,7 +220,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                     opacity: !isGemini ? 0.92 : 1,
                   }}
                 >
-                  连接自己 4060 电脑 /tts 接口
+                  两台电脑 Tailscale 自由切换与接力
                 </span>
               </button>
             </div>
@@ -411,29 +414,80 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 </button>
               </div>
             ) : (
-              /* MODE 2: Custom Local GPT-SoVITS Interface */
+              /* MODE 2: Dual-PC Tailscale Backends + Custom Local GPT-SoVITS */
               <div
-                className="space-y-3.5 rounded-2xl p-4"
+                className="space-y-4 rounded-2xl p-4"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   border: '1px solid var(--border-subtle)',
                 }}
               >
                 <div className="text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
-                  填入你电脑的 <strong>Tailscale 永久 HTTPS 网址</strong>（如 <code>https://my-pc.tailxxxx.ts.net</code>）：
-                  同时兼容<strong>「电脑全能后端（Gemini 代理后台预合成硬盘缓存 ➔ 4060 GPT-SoVITS ➔ 晓晓兜底）」</strong>与原生 GPT-SoVITS <code>/tts</code> 接口。
+                  两台 Windows 电脑都能用（<strong>普通电脑无需 4060 显卡</strong>，只要双击启动{' '}
+                  <code>8788</code> 端口并运行 <code>tailscale serve --bg 8788</code> 即可）。一台关机时手机自动接力到另一台！
                 </div>
 
+                {/* 3-button PC priority selector */}
                 <div className="space-y-1.5">
+                  <label className="text-xs font-semibold">双电脑切换策略（断线 45 秒自动接力）</label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        {id: 'auto', label: '自动接力（电脑1➔2）'},
+                        {id: 'pc1', label: '优先电脑 1'},
+                        {id: 'pc2', label: '优先电脑 2'},
+                      ] as Array<{id: ActivePcSlot; label: string}>
+                    ).map((opt) => {
+                      const selected = settings.customLocalTts.activePc === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            resetPcFailoverCooldowns();
+                            onUpdate({
+                              customLocalTts: {
+                                ...settings.customLocalTts,
+                                activePc: opt.id,
+                              },
+                            });
+                          }}
+                          className="min-h-[38px] rounded-xl px-2 text-[11px] font-semibold active:scale-[0.99]"
+                          style={{
+                            backgroundColor: selected ? 'var(--accent)' : 'var(--bg-elevated)',
+                            color: selected ? 'var(--accent-fg)' : 'var(--text-primary)',
+                            border: selected
+                              ? '1px solid var(--accent)'
+                              : '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* PC 1 Card */}
+                <div
+                  className="space-y-2 rounded-xl p-3"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
                   <div className="flex items-center justify-between gap-2">
-                    <label className="text-xs font-semibold">电脑后端 / GPT-SoVITS 地址（Tailscale HTTPS）</label>
+                    <label className="text-xs font-semibold">电脑 1（主力机，如 4060 电脑）</label>
                     <button
                       type="button"
-                      disabled={localProbe.loading}
+                      disabled={pcProbes.pc1.loading}
                       onClick={async () => {
-                        setLocalProbe({loading: true, message: '检测中…'});
-                        const res = await probeLocalBackendHealth(settings.customLocalTts.endpointUrl);
-                        setLocalProbe({loading: false, message: res.message});
+                        setPcProbes((p) => ({...p, pc1: {loading: true, message: '检测中…'}}));
+                        const res = await probeLocalBackendHealth(
+                          settings.customLocalTts.endpointUrl,
+                        );
+                        if (res.ok) resetPcFailoverCooldowns('pc1');
+                        setPcProbes((p) => ({...p, pc1: {loading: false, message: res.message}}));
                       }}
                       className="rounded-lg px-2.5 py-1 text-[11px] font-semibold active:opacity-80"
                       style={{
@@ -441,7 +495,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                         color: 'var(--accent)',
                       }}
                     >
-                      {localProbe.loading ? '检测中…' : '一键检测连接'}
+                      {pcProbes.pc1.loading ? '检测中…' : '一键检测连接'}
                     </button>
                   </div>
                   <input
@@ -450,138 +504,210 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                     autoCapitalize="off"
                     autoCorrect="off"
                     spellCheck={false}
-                    placeholder="https://你的电脑名.tailxxxx.ts.net"
+                    placeholder="https://电脑1名字.tailxxxx.ts.net"
                     value={settings.customLocalTts.endpointUrl}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      resetPcFailoverCooldowns('pc1');
                       onUpdate({
                         customLocalTts: {
                           ...settings.customLocalTts,
                           endpointUrl: e.target.value,
                         },
-                      })
-                    }
-                    className="min-h-[42px] w-full rounded-xl px-3 text-xs outline-none"
+                      });
+                    }}
+                    className="min-h-[40px] w-full rounded-xl px-3 text-xs outline-none"
                     style={{
-                      backgroundColor: 'var(--bg-elevated)',
+                      backgroundColor: 'var(--bg-surface)',
                       color: 'var(--text-primary)',
                       border: '1px solid var(--border-strong)',
                     }}
                   />
-                  {localProbe.message && (
+                  {pcProbes.pc1.message && (
                     <div className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
-                      {localProbe.message}
+                      {pcProbes.pc1.message}
                     </div>
                   )}
                 </div>
 
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold">
-                    参考音频路径（ref_audio_path，服务端本地路径）
-                  </label>
+                {/* PC 2 Card */}
+                <div
+                  className="space-y-2 rounded-xl p-3"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold">电脑 2（备用机，普通 Windows 电脑同样适用）</label>
+                    <button
+                      type="button"
+                      disabled={pcProbes.pc2.loading}
+                      onClick={async () => {
+                        setPcProbes((p) => ({...p, pc2: {loading: true, message: '检测中…'}}));
+                        const res = await probeLocalBackendHealth(
+                          settings.customLocalTts.secondaryEndpointUrl,
+                        );
+                        if (res.ok) resetPcFailoverCooldowns('pc2');
+                        setPcProbes((p) => ({...p, pc2: {loading: false, message: res.message}}));
+                      }}
+                      className="rounded-lg px-2.5 py-1 text-[11px] font-semibold active:opacity-80"
+                      style={{
+                        backgroundColor: 'var(--accent-soft)',
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      {pcProbes.pc2.loading ? '检测中…' : '一键检测连接'}
+                    </button>
+                  </div>
                   <input
-                    type="text"
+                    type="url"
+                    inputMode="url"
                     autoCapitalize="off"
                     autoCorrect="off"
                     spellCheck={false}
-                    placeholder="例如 D:/GPT-SoVITS/ref/jok.wav"
-                    value={settings.customLocalTts.refAudioPath}
-                    onChange={(e) =>
+                    placeholder="https://电脑2名字.tailxxxx.ts.net"
+                    value={settings.customLocalTts.secondaryEndpointUrl}
+                    onChange={(e) => {
+                      resetPcFailoverCooldowns('pc2');
                       onUpdate({
                         customLocalTts: {
                           ...settings.customLocalTts,
-                          refAudioPath: e.target.value,
+                          secondaryEndpointUrl: e.target.value,
                         },
-                      })
-                    }
+                      });
+                    }}
                     className="min-h-[40px] w-full rounded-xl px-3 text-xs outline-none"
                     style={{
-                      backgroundColor: 'var(--bg-elevated)',
+                      backgroundColor: 'var(--bg-surface)',
                       color: 'var(--text-primary)',
                       border: '1px solid var(--border-strong)',
                     }}
                   />
+                  {pcProbes.pc2.message && (
+                    <div className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
+                      {pcProbes.pc2.message}
+                    </div>
+                  )}
                 </div>
 
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold">参考音频对应台词（prompt_text）</label>
-                  <input
-                    type="text"
-                    placeholder="填写参考音频里说的那句话"
-                    value={settings.customLocalTts.promptText}
-                    onChange={(e) =>
-                      onUpdate({
-                        customLocalTts: {
-                          ...settings.customLocalTts,
-                          promptText: e.target.value,
-                        },
-                      })
-                    }
-                    className="min-h-[40px] w-full rounded-xl px-3 text-xs outline-none"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-primary)',
-                      border: '1px solid var(--border-strong)',
-                    }}
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
-                      参考音频语种
-                    </label>
-                    <select
-                      value={settings.customLocalTts.promptLang}
-                      onChange={(e) =>
-                        onUpdate({
-                          customLocalTts: {
-                            ...settings.customLocalTts,
-                            promptLang: e.target.value as GptSovitsLang,
-                          },
-                        })
-                      }
-                      className="min-h-[38px] w-full rounded-xl px-2.5 text-xs outline-none"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        color: 'var(--text-primary)',
-                        border: '1px solid var(--border-strong)',
-                      }}
-                    >
-                      {GPTSOVITS_LANG_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                {/* Optional GPT-SoVITS GPU Parameters */}
+                <div
+                  className="space-y-3 border-t pt-3"
+                  style={{borderColor: 'var(--border-subtle)'}}
+                >
+                  <div className="text-xs font-semibold" style={{color: 'var(--text-secondary)'}}>
+                    可选进阶：本地 GPT-SoVITS 克隆女声参数（仅装了显卡模型才需要填）
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
-                      朗读合成语种
+                    <label className="text-xs font-semibold">
+                      参考音频路径（ref_audio_path，服务端本地路径）
                     </label>
-                    <select
-                      value={settings.customLocalTts.textLang}
+                    <input
+                      type="text"
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      placeholder="例如 D:/GPT-SoVITS/ref/jok.wav"
+                      value={settings.customLocalTts.refAudioPath}
                       onChange={(e) =>
                         onUpdate({
                           customLocalTts: {
                             ...settings.customLocalTts,
-                            textLang: e.target.value as GptSovitsLang,
+                            refAudioPath: e.target.value,
                           },
                         })
                       }
-                      className="min-h-[38px] w-full rounded-xl px-2.5 text-xs outline-none"
+                      className="min-h-[40px] w-full rounded-xl px-3 text-xs outline-none"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
                         color: 'var(--text-primary)',
                         border: '1px solid var(--border-strong)',
                       }}
-                    >
-                      {GPTSOVITS_LANG_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold">参考音频对应台词（prompt_text）</label>
+                    <input
+                      type="text"
+                      placeholder="填写参考音频里说的那句话"
+                      value={settings.customLocalTts.promptText}
+                      onChange={(e) =>
+                        onUpdate({
+                          customLocalTts: {
+                            ...settings.customLocalTts,
+                            promptText: e.target.value,
+                          },
+                        })
+                      }
+                      className="min-h-[40px] w-full rounded-xl px-3 text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-primary)',
+                        border: '1px solid var(--border-strong)',
+                      }}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
+                        参考音频语种
+                      </label>
+                      <select
+                        value={settings.customLocalTts.promptLang}
+                        onChange={(e) =>
+                          onUpdate({
+                            customLocalTts: {
+                              ...settings.customLocalTts,
+                              promptLang: e.target.value as GptSovitsLang,
+                            },
+                          })
+                        }
+                        className="min-h-[38px] w-full rounded-xl px-2.5 text-xs outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--border-strong)',
+                        }}
+                      >
+                        {GPTSOVITS_LANG_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium" style={{color: 'var(--text-secondary)'}}>
+                        朗读合成语种
+                      </label>
+                      <select
+                        value={settings.customLocalTts.textLang}
+                        onChange={(e) =>
+                          onUpdate({
+                            customLocalTts: {
+                              ...settings.customLocalTts,
+                              textLang: e.target.value as GptSovitsLang,
+                            },
+                          })
+                        }
+                        className="min-h-[38px] w-full rounded-xl px-2.5 text-xs outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--border-strong)',
+                        }}
+                      >
+                        {GPTSOVITS_LANG_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                 </div>
 
@@ -599,7 +725,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                   ) : (
                     <Volume2 className="h-4 w-4" />
                   )}
-                  <span>试听测试本地 GPT-SoVITS 接口</span>
+                  <span>试听测试当前双电脑 / 本地后端</span>
                 </button>
               </div>
             )}
