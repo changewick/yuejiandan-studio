@@ -53,7 +53,12 @@
 - **3.5 L1 + L2 双层缓存整改（`src/utils/audioCache.ts` & `pc-backend/server.mjs`）**：
   - 升级 `CACHE_SCHEMA_VERSION = 'v2'`，缓存键完整覆盖：原始文本、服务商、模型、声音 ID、语速、音调、情绪/上下文提示、剧本模式 `scriptMode`、方言 `dialect`、参考音频路径与参考台词 `promptText/promptLang`；电脑后端磁盘缓存同步纳入 `ref_audio_path` 与 `prompt_text`。
   - **旧版缓存自动失效清理**：读取或淘汰扫描遇到非 `v2|` 旧键立即判定失效并后台异步清除。
-  - **真 LRU + 双重容量上限 + 一键全清**：L1 内存上限 32MB/40 段，L2 IndexedDB 上限 160MB/360 段、单文件上限 8MB；读取命中节流刷新 `updatedAt` 实现真 LRU；用户点击清理缓存通过 `onAudioCacheCleared` 同时清空 L1 内存与 L2 IndexedDB（启动 App 时保留已有缓存不误清）。
+  - **真 LRU + 双重容量上限 + 一键全清**：L1 内存上限 `20MB / 36 段`，L2 IndexedDB 上限 `45MB / 160 段`、单文件上限 `8MB`；读取命中节流刷新 `updatedAt` 实现真 LRU；用户点击清理缓存通过 `onAudioCacheCleared` 同时清空 L1 内存与 L2 IndexedDB（启动 App 时保留已有缓存不误清）。
+- **3.6 PC 后端安全加固、模型清理与云端一键绑定统一**：
+  - `GET /` 控制台移除 `geminiApiKey` 明文回填（留空提交自动保留原密钥，填 `CLEAR` 可主动清空）；`/api/config`、`/api/clear-cache`、`/api/shutdown` 增加防反向代理本机直连校验并收紧管理接口 CORS（仅允许本机 Loopback Origin，绝不返回 `*`）。
+  - 彻底清理已停用的旧版 2.5 Preview TTS 模型引用，改为 `gemini-3.8-flash-lite-tts` 与 `gemini-3.8-flash-tts` 互为 `429` 备用轮换。
+  - 统一 Cloudflare Worker（`worker.js`）与 `src/utils/storage.ts` 的一键绑定参数（`?bindLocal=...&slot=pc1|pc2`，并向下兼容旧 `?bindSlot=cloud&url=...`）。
+  - `start-pc.bat` 与 `双击一键启动后端.bat` 双脚本均内置 8788 端口旧进程自动清理逻辑。
 
 ### 3. 第二阶段 P0：手机端文字与界面流畅度优化（4.1 – 4.3）
 
@@ -134,7 +139,7 @@ qingyun-tingshu/
 │   ├── qr.mjs                           # 零依赖 SVG 二维码生成器
 │   ├── start.mjs                        # 启动入口
 │   ├── start-pc.bat                     # 推荐启动脚本 (含自动清理旧版 8788 端口进程)
-│   ├── 双击一键启动后端.bat              # 备用启动脚本
+│   ├── 双击一键启动后端.bat              # 中文名启动脚本 (已同步自动清理旧版 8788 端口进程)
 │   ├── config.example.json              # 配置模板 (实际 config.json 由控制台生成，不入包)
 │   └── README.md                        # 电脑后端使用指南
 └── cloudflare-worker/
@@ -151,20 +156,20 @@ qingyun-tingshu/
 bun install      # 或 npm install
 bun run dev      # 本地开发预览
 bun run lint     # TypeScript 类型检查 (tsc --noEmit)
-bun test         # 运行全部 34 项单元测试
+bun test         # 运行全部 37 项单元测试
 bun run build    # 生成 dist/ 生产静态包
 ```
 > 提示：`vite.config.ts` 生产构建使用 `base: '/yuejiandan-studio/'`（适配 GitHub Pages）；若部署到自有域名根目录，将该行改为 `'/'` 即可。
 
 ### Windows 电脑后端
 1. 解压 `pc-backend-windows.zip`（升级旧版时把旧 `config.json` 复制进来即可保留 Key 和代理配置）。
-2. 双击 **`start-pc.bat`**，等待浏览器打开 `http://127.0.0.1:8788`。
-3. 填入 Gemini API Key（保存在电脑本地环境变量/配置中，不进前端源码）、本机代理地址（如 `127.0.0.1:7890`）、可选的本机或 4060 电脑 `GPT-SoVITS` 地址（如 `http://192.168.1.x:9880/tts`），保存后点击「试听一句（顺便测速）」。
+2. 双击 **`start-pc.bat`**（或 **`双击一键启动后端.bat`**，两者均已内置清理 8788 旧进程逻辑），等待浏览器打开 `http://127.0.0.1:8788`。
+3. 填入 Gemini API Key（仅在本机直连控制台写入本地配置，页面不回显明文密钥）、本机代理地址（如 `127.0.0.1:7890`）、可选的本机或 4060 电脑 `GPT-SoVITS` 地址（如 `http://192.168.1.x:9880/tts`），保存后点击「试听一句（顺便测速）」。
 4. 终端执行一次 `tailscale serve --bg 8788`，手机扫码或填 `https://电脑名.tailxxxx.ts.net` 绑定。
 
 ---
 
 ## 五、打包前验证摘要
-- `bun test`：**34 pass / 0 fail**（774 expect assertions，覆盖 5 个测试套件）
+- `bun test`：**37 pass / 0 fail**（824 expect assertions，覆盖 5 个测试套件）
 - `node --check`：`pc-backend/server.mjs`、`qr.mjs`、`start.mjs`、`cloudflare-worker/worker.js` 全部通过
 - 下一待执行阶段（按总指令）：**第五章（第三阶段：建立统一 `src/tts/` 多引擎 TTS Provider 架构）** 与 **第六章（第四阶段：接入国际/本地多 TTS 服务）**

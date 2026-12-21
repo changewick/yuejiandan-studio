@@ -190,7 +190,7 @@ describe('synthesizeGeminiDirect fastest free model & 429 rotation', () => {
     expect(callCount).toBe(1);
   });
 
-  it('rotates automatically from 3.8-flash-lite-tts to 2.5-flash-preview-tts on 429 burst limit', async () => {
+  it('rotates automatically between 3.8-flash-lite-tts and 3.8-flash-tts on 429 burst limit', async () => {
     const calledModels: string[] = [];
     const fakePcm = btoa(String.fromCharCode(0x00, 0x01, 0x02, 0x03));
 
@@ -242,7 +242,57 @@ describe('synthesizeGeminiDirect fastest free model & 429 rotation', () => {
     });
 
     expect(blob.size).toBe(48);
-    expect(calledModels).toEqual(['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts']);
+    expect(calledModels).toEqual(['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']);
+
+    // Also test reverse 429 rotation: primary 3.8-flash-tts -> backup 3.8-flash-lite-tts
+    resetGeminiModelResolutionCache();
+    calledModels.length = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const model = url.match(/models\/([^:]+):generateContent/)?.[1] ?? '';
+      calledModels.push(model);
+      if (model === 'gemini-3.8-flash-tts') {
+        return new Response(
+          JSON.stringify({error: {code: 429, message: 'Resource exhausted. Please retry in 5s.'}}),
+          {status: 429, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      data: fakePcm,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    const blobReverse = await synthesizeGeminiDirect({
+      text: '反向轮换免费额度池测试。',
+      pitchOffset: 0,
+      scriptMode: false,
+      geminiDirect: {
+        apiKey: 'AIzaTestKey123',
+        model: 'gemini-3.8-flash-tts',
+        prebuiltVoice: 'Leda',
+        voiceDisplayName: 'Leda',
+        stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+        favoriteVoices: [],
+      },
+    });
+    expect(blobReverse.size).toBe(48);
+    expect(calledModels).toEqual(['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']);
   });
 
   it('throws RateLimitError with parsed retryAfterMs when all free buckets return 429', async () => {

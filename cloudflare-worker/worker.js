@@ -361,7 +361,10 @@ async function synthesizeEdgeMp3({text, voice, pitchOffset}) {
 }
 
 function renderLandingHtml(origin) {
-  const bindLink = `${APP_URL}?bindSlot=cloud&url=${encodeURIComponent(origin)}&name=${encodeURIComponent('24h 免费云端')}`;
+  const encodedOrigin = encodeURIComponent(origin);
+  const encodedName = encodeURIComponent('24h 免费云端');
+  const bindBackupLink = `${APP_URL}?bindLocal=${encodedOrigin}&slot=pc2&name=${encodedName}`;
+  const bindPrimaryLink = `${APP_URL}?bindLocal=${encodedOrigin}&slot=pc1&name=${encodedName}`;
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -376,6 +379,7 @@ function renderLandingHtml(origin) {
     p { font-size: 14px; color: #5C574F; line-height: 1.6; }
     .url-box { background: #F2EFE7; padding: 10px 12px; border-radius: 12px; font-family: monospace; font-size: 12px; word-break: break-all; margin: 14px 0; }
     .btn { display: block; text-align: center; background: #8C4A32; color: #FAF8F3; text-decoration: none; font-weight: 600; font-size: 15px; padding: 14px 16px; border-radius: 14px; margin-top: 16px; }
+    .btn.sec { background: #EFE9DD; color: #1F1D1A; font-size: 13px; padding: 11px 14px; margin-top: 10px; }
   </style>
 </head>
 <body>
@@ -384,7 +388,8 @@ function renderLandingHtml(origin) {
     <h1>清韵听书 · 零密钥云端语音后端</h1>
     <p>本节点无需任何 API Key，全天 24 小时在线，两台电脑关机时也能无限畅听万字长文。</p>
     <div class="url-box">${origin}</div>
-    <a class="btn" href="${bindLink}">📱 一键绑定到「清韵听书」App</a>
+    <a class="btn" href="${bindBackupLink}">📱 一键绑定到「清韵听书」（备用节点 · 电脑 2）</a>
+    <a class="btn sec" href="${bindPrimaryLink}">📱 绑定为主力节点（电脑 1）</a>
   </div>
 </body>
 </html>`;

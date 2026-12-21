@@ -41,19 +41,13 @@ export const GEMINI_TTS_MODELS: GeminiModelMeta[] = [
     id: 'gemini-3.8-flash-lite-tts',
     label: 'Gemini 3.8 Flash-Lite TTS',
     badge: '最快 · 免费首选',
-    hint: '极速低延迟（~1秒出声）· 免费请求额度最高，读长文最稳',
-  },
-  {
-    id: 'gemini-2.5-flash-preview-tts',
-    label: 'Gemini 2.5 Flash Preview TTS',
-    badge: '高兼容备用',
-    hint: '独立免费额度池 · 当 3.8 限速时自动无感轮换接力',
+    hint: '极速低延迟（~1秒出声）· 免费请求额度最高，限速时自动轮换 3.8 Flash 接力',
   },
   {
     id: 'gemini-3.8-flash-tts',
     label: 'Gemini 3.8 Flash TTS',
     badge: '旗舰高表现',
-    hint: '情感表现力最细腻 · 注意免费 Key 单分钟限额较严',
+    hint: '情感表现力最细腻 · 限速时自动轮换 3.8 Flash-Lite 免费额度池接力',
   },
 ];
 
