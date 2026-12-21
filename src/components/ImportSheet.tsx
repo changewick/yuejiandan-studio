@@ -1,12 +1,12 @@
-import React, {useRef, useState} from 'react';
-import {ClipboardPaste, FileText, Loader2, Play, Upload} from 'lucide-react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {ClipboardPaste, FileText, Loader2, Play, Upload, X} from 'lucide-react';
 import type {BookDocument} from '../types/reader';
 import {hasScreenplayCues} from '../utils/scriptParser';
 import {
   detectDialect,
   estimateListeningMinutes,
   extractTitleFromText,
-  splitIntoParagraphsAsync,
+  parseTextInBackground,
 } from '../utils/textParser';
 import {BottomSheet} from './BottomSheet';
 
@@ -15,6 +15,10 @@ interface ImportSheetProps {
   onUnlockAudio: () => void;
   onImport: (book: BookDocument, options?: {autoPlay?: boolean; enableScriptMode?: boolean}) => void;
   onClose: () => void;
+}
+
+function isAbortErrorLike(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as {name?: string}).name === 'AbortError');
 }
 
 export const ImportSheet: React.FC<ImportSheetProps> = ({
@@ -27,10 +31,42 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
   const [charCount, setCharCount] = useState(0);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [isParsing, setIsParsing] = useState(false);
+  const [parseProgress, setParseProgress] = useState(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  // Uncontrolled textarea + rAF counter + async time-sliced splitting = zero lag on 50,000+ chars
+  // Uncontrolled textarea + rAF counter + Web Worker / incremental splitting = zero lag on 50,000+ chars
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const countRafRef = useRef<number | null>(null);
+  const parseAbortRef = useRef<AbortController | null>(null);
+
+  const abortActiveParse = useCallback(() => {
+    if (parseAbortRef.current) {
+      parseAbortRef.current.abort();
+      parseAbortRef.current = null;
+    }
+  }, []);
+
+  const cancelParsing = useCallback(() => {
+    abortActiveParse();
+    setIsParsing(false);
+    setParseProgress(0);
+    setStatusNotice('已取消导入解析。');
+  }, [abortActiveParse]);
+
+  const handleClose = useCallback(() => {
+    abortActiveParse();
+    setIsParsing(false);
+    setParseProgress(0);
+    onClose();
+  }, [abortActiveParse, onClose]);
+
+  useEffect(() => {
+    return () => {
+      abortActiveParse();
+      if (countRafRef.current !== null) {
+        window.cancelAnimationFrame(countRafRef.current);
+      }
+    };
+  }, [abortActiveParse]);
 
   const handleTextareaInput = () => {
     if (countRafRef.current !== null) return;
@@ -47,6 +83,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
     }
     setTitle('');
     setCharCount(0);
+    setParseProgress(0);
     setStatusNotice(null);
     if (textareaRef.current) {
       textareaRef.current.value = '';
@@ -55,9 +92,17 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
 
   const createBookFromRawAsync = async (
     rawText: string,
+    signal: AbortSignal,
     customTitle?: string,
   ): Promise<{book: BookDocument; detectedScript: boolean} | null> => {
-    const segs = await splitIntoParagraphsAsync(rawText);
+    const segs = await parseTextInBackground(rawText, {
+      signal,
+      onProgress: (pct) => {
+        if (!signal.aborted) {
+          setParseProgress(pct);
+        }
+      },
+    });
     if (segs.length === 0) return null;
     let totalChars = 0;
     for (let i = 0; i < segs.length; i++) {
@@ -94,6 +139,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
       return;
     }
 
+    const controller = new AbortController();
     try {
       const clipText = (await navigator.clipboard.readText()).trim();
       if (!clipText) {
@@ -101,8 +147,13 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
         return;
       }
 
+      abortActiveParse();
+      parseAbortRef.current = controller;
       setIsParsing(true);
-      const result = await createBookFromRawAsync(clipText, title);
+      setParseProgress(0);
+
+      const result = await createBookFromRawAsync(clipText, controller.signal, title);
+      if (controller.signal.aborted) return;
       if (!result) {
         setStatusNotice('剪贴板内容为空白，无法生成段落。');
         return;
@@ -114,11 +165,16 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
       });
       resetForm();
       onClose();
-    } catch {
+    } catch (err) {
+      if (isAbortErrorLike(err) || controller.signal.aborted) return;
       setStatusNotice('iOS 提示未授予剪贴板权限，请轻点下方文本框直接粘贴，再点「导入并朗读」。');
       textareaRef.current?.focus();
     } finally {
+      if (parseAbortRef.current === controller) {
+        parseAbortRef.current = null;
+      }
       setIsParsing(false);
+      setParseProgress(0);
     }
   };
 
@@ -161,9 +217,16 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
       return;
     }
 
+    abortActiveParse();
+    const controller = new AbortController();
+    parseAbortRef.current = controller;
     setIsParsing(true);
+    setParseProgress(0);
+    setStatusNotice(null);
+
     try {
-      const result = await createBookFromRawAsync(rawText, title);
+      const result = await createBookFromRawAsync(rawText, controller.signal, title);
+      if (controller.signal.aborted) return;
       if (!result) {
         setStatusNotice('文本内容为空白，请检查后重试。');
         return;
@@ -174,8 +237,15 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
       });
       resetForm();
       onClose();
+    } catch (err) {
+      if (isAbortErrorLike(err) || controller.signal.aborted) return;
+      setStatusNotice(err instanceof Error ? err.message : '文本解析失败，请重试。');
     } finally {
+      if (parseAbortRef.current === controller) {
+        parseAbortRef.current = null;
+      }
       setIsParsing(false);
+      setParseProgress(0);
     }
   };
 
@@ -189,9 +259,9 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
   return (
     <BottomSheet
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       title="极速导入长文或小说"
-      subtitle="支持 5,000～100,000 字异步秒导 · 正文自动存入 IndexedDB 不卡手机"
+      subtitle="支持 5,000～100,000 字后台解析 · 原文完整保留不删改 · 自动存入 IndexedDB"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         <button
@@ -209,8 +279,45 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
           ) : (
             <ClipboardPaste className="h-4 w-4 shrink-0" />
           )}
-          <span>{isParsing ? '正在切分万字长文…' : '一键粘贴剪贴板并立刻朗读'}</span>
+          <span>{isParsing ? `正在切分长文… ${parseProgress}%` : '一键粘贴剪贴板并立刻朗读'}</span>
         </button>
+
+        {isParsing && (
+          <div
+            className="rounded-xl px-3.5 py-2.5"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="mb-1.5 flex items-center justify-between text-xs">
+              <span style={{color: 'var(--text-secondary)'}}>
+                后台解析进度：{parseProgress}%
+              </span>
+              <button
+                type="button"
+                onClick={cancelParsing}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-medium"
+                style={{color: 'var(--accent)'}}
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>取消解析</span>
+              </button>
+            </div>
+            <div
+              className="h-1.5 w-full overflow-hidden rounded-full"
+              style={{backgroundColor: 'var(--border-subtle)'}}
+            >
+              <div
+                className="h-full transition-all duration-150"
+                style={{
+                  width: `${Math.max(4, parseProgress)}%`,
+                  backgroundColor: 'var(--accent)',
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         <div>
           <input
@@ -222,8 +329,9 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
           />
           <button
             type="button"
+            disabled={isParsing}
             onClick={() => fileInputRef.current?.click()}
-            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl px-4 py-2 text-xs font-medium sm:text-sm"
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl px-4 py-2 text-xs font-medium disabled:opacity-55 sm:text-sm"
             style={{
               backgroundColor: 'var(--bg-surface)',
               border: '1px dashed var(--border-strong)',
@@ -313,7 +421,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
             }}
           >
             <FileText className="h-4 w-4" />
-            <span>{isParsing ? '分段中…' : '加入书架'}</span>
+            <span>{isParsing ? `解析中 ${parseProgress}%` : '加入书架'}</span>
           </button>
 
           <button
@@ -330,7 +438,7 @@ export const ImportSheet: React.FC<ImportSheetProps> = ({
             ) : (
               <Play className="h-4 w-4" />
             )}
-            <span>{isParsing ? '分段中…' : '导入并朗读'}</span>
+            <span>{isParsing ? `解析中 ${parseProgress}%` : '导入并朗读'}</span>
           </button>
         </div>
       </form>

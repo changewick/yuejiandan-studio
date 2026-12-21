@@ -42,6 +42,19 @@ export class RateLimitError extends Error {
   }
 }
 
+export class ContentBlockedError extends Error {
+  blockReason: string;
+  provider: string;
+  constructor(blockReason: string, provider = 'Gemini') {
+    super(
+      `第三方语音服务（${provider}）拒绝合成该段原文（原因：${blockReason}）。系统未删改任何原文；建议在「设置 → 语音引擎」切换至本地自托管模型（电脑后端 GPT-SoVITS）原样朗读。`,
+    );
+    this.name = 'ContentBlockedError';
+    this.blockReason = blockReason;
+    this.provider = provider;
+  }
+}
+
 export function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as {name?: string}).name;
@@ -371,6 +384,22 @@ function parseRetryAfterMs(message: string, headerVal: string | null): number {
   return 12_000;
 }
 
+const RELAXED_GEMINI_SAFETY_SETTINGS = [
+  {category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE'},
+  {category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE'},
+  {category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE'},
+  {category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE'},
+];
+
+const GEMINI_BLOCK_FINISH_REASONS = new Set([
+  'SAFETY',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'RECITATION',
+  'SPII',
+  'IMAGE_SAFETY',
+]);
+
 async function requestGeminiModel(params: {
   apiKey: string;
   model: GeminiTtsModel;
@@ -406,6 +435,7 @@ async function requestGeminiModel(params: {
 
   const body = {
     contents: [{role: 'user', parts: [partPayload]}],
+    safetySettings: RELAXED_GEMINI_SAFETY_SETTINGS,
     generationConfig: {
       responseModalities: ['AUDIO'],
       speechConfig: {
@@ -430,7 +460,13 @@ async function requestGeminiModel(params: {
   }
 
   const data = (await res.json().catch(() => null)) as {
+    promptFeedback?: {
+      blockReason?: string;
+      blockReasonMessage?: string;
+    };
     candidates?: Array<{
+      finishReason?: string;
+      finishMessage?: string;
       content?: {parts?: Array<{inlineData?: {data?: string; mimeType?: string}}>};
     }>;
     error?: {message?: string};
@@ -446,10 +482,30 @@ async function requestGeminiModel(params: {
     throw err;
   }
 
+  const promptBlock = data?.promptFeedback?.blockReason;
+  const finishReason = data?.candidates?.[0]?.finishReason;
   const parts = data?.candidates?.[0]?.content?.parts ?? [];
   const audioPart = parts.find((p) => p.inlineData?.data);
   if (!audioPart?.inlineData?.data) {
-    throw new Error('Gemini 未返回音频数据，请点击重试');
+    if (promptBlock) {
+      const detail = data?.promptFeedback?.blockReasonMessage
+        ? `${promptBlock}: ${data.promptFeedback.blockReasonMessage}`
+        : promptBlock;
+      console.warn('[清韵TTS] 第三方内容审核拒绝 (promptFeedback):', detail);
+      throw new ContentBlockedError(detail, 'Gemini');
+    }
+    if (finishReason && GEMINI_BLOCK_FINISH_REASONS.has(finishReason.toUpperCase())) {
+      const detail = data?.candidates?.[0]?.finishMessage
+        ? `${finishReason}: ${data.candidates[0].finishMessage}`
+        : finishReason;
+      console.warn('[清韵TTS] 第三方内容审核拒绝 (finishReason):', detail);
+      throw new ContentBlockedError(detail, 'Gemini');
+    }
+    throw new Error(
+      finishReason && finishReason !== 'STOP'
+        ? `Gemini 未返回音频数据（finishReason: ${finishReason}）`
+        : 'Gemini 未返回音频数据，请点击重试',
+    );
   }
 
   return base64AudioToWavBlob(audioPart.inlineData.data, audioPart.inlineData.mimeType);
@@ -460,6 +516,7 @@ export async function synthesizeGeminiDirect(params: {
   pitchOffset: number;
   scriptMode: boolean;
   geminiDirect: GeminiDirectConfig;
+  contextualStyle?: string;
   overrideVoiceId?: string;
   signal?: AbortSignal;
 }): Promise<Blob> {
@@ -476,6 +533,10 @@ export async function synthesizeGeminiDirect(params: {
   let finalText = params.text.trim();
   const baseStyle = params.geminiDirect.stylePrompt.trim() || DEFAULT_GEMINI_STYLE_PROMPT;
   const styleParts: string[] = [baseStyle];
+
+  if (params.contextualStyle && params.contextualStyle.trim()) {
+    styleParts.push(params.contextualStyle.trim());
+  }
 
   const pitchHint = buildPitchDescriptor(params.pitchOffset);
   if (pitchHint) styleParts.push(pitchHint);
@@ -521,6 +582,9 @@ export async function synthesizeGeminiDirect(params: {
     if (params.signal?.aborted || isAbortError(err)) {
       throw createAbortError();
     }
+    if (err instanceof ContentBlockedError) {
+      throw err;
+    }
 
     let lastErr: unknown = err;
     const status = (err as {httpStatus?: number})?.httpStatus;
@@ -543,6 +607,9 @@ export async function synthesizeGeminiDirect(params: {
       } catch (retryErr) {
         if (params.signal?.aborted || isAbortError(retryErr)) {
           throw createAbortError();
+        }
+        if (retryErr instanceof ContentBlockedError) {
+          throw retryErr;
         }
         lastErr = retryErr;
       }
@@ -572,9 +639,16 @@ export async function synthesizeGeminiDirect(params: {
           if (params.signal?.aborted || isAbortError(fbErr)) {
             throw createAbortError();
           }
+          if (fbErr instanceof ContentBlockedError) {
+            throw fbErr;
+          }
           lastErr = fbErr;
         }
       }
+    }
+
+    if (lastErr instanceof ContentBlockedError) {
+      throw lastErr;
     }
 
     const finalStatus = (lastErr as {httpStatus?: number})?.httpStatus ?? status;
@@ -712,6 +786,7 @@ export async function synthesizeGptSovits(params: {
     voice?: string;
     model?: GeminiTtsModel;
     stylePrompt?: string;
+    contextualStyle?: string;
   };
   priority?: 'playback' | 'prefetch';
   signal?: AbortSignal;
@@ -740,6 +815,13 @@ export async function synthesizeGptSovits(params: {
     throw new Error('当前段落没有可朗读的台词正文。');
   }
 
+  const mergedStylePrompt = [
+    params.geminiHints?.stylePrompt?.trim() || '',
+    params.geminiHints?.contextualStyle?.trim() || '',
+  ]
+    .filter(Boolean)
+    .join('；');
+
   const payload: Record<string, unknown> = {
     text: cleanText,
     text_lang: params.config.textLang || 'zh',
@@ -753,7 +835,7 @@ export async function synthesizeGptSovits(params: {
       ? {
           geminiVoice: params.geminiHints.voice,
           geminiModel: params.geminiHints.model,
-          stylePrompt: params.geminiHints.stylePrompt,
+          stylePrompt: mergedStylePrompt || params.geminiHints.stylePrompt,
         }
       : {}),
   };
