@@ -95,7 +95,7 @@ const ParagraphItemInner: React.FC<ParagraphItemProps> = ({
                 color: 'var(--accent-fg)',
               }}
             >
-              {selectedStatus === 'loading' ? (
+              {selectedStatus === 'loading' || selectedStatus === 'buffering' ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : selectedStatus === 'playing' ? (
                 <Pause className="h-3.5 w-3.5" />
@@ -105,9 +105,15 @@ const ParagraphItemInner: React.FC<ParagraphItemProps> = ({
               <span>
                 {selectedStatus === 'loading'
                   ? '合成中…'
-                  : selectedStatus === 'playing'
-                    ? '暂停'
-                    : '从本段朗读'}
+                  : selectedStatus === 'buffering'
+                    ? '缓冲中…'
+                    : selectedStatus === 'playing'
+                      ? '暂停'
+                      : selectedStatus === 'error'
+                        ? '重试朗读'
+                        : selectedStatus === 'completed'
+                          ? '已读完'
+                          : '从本段朗读'}
               </span>
             </button>
 

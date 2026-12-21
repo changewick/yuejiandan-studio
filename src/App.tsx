@@ -175,22 +175,45 @@ export default function App() {
     }
   }, [settings.theme, settings.font, settings.fontSize, settings.lineHeight]);
 
-  // Debounced lightweight metadata persistence
+  const booksRef = useRef(books);
+  booksRef.current = books;
+
+  // Debounced lightweight metadata persistence + immediate flush on page hide/exit
   useEffect(() => {
     if (saveMetaTimerRef.current !== null) {
       window.clearTimeout(saveMetaTimerRef.current);
     }
     saveMetaTimerRef.current = window.setTimeout(() => {
       saveMetaTimerRef.current = null;
-      saveBooksMeta(books);
+      saveBooksMeta(booksRef.current);
     }, 350);
 
     return () => {
       if (saveMetaTimerRef.current !== null) {
         window.clearTimeout(saveMetaTimerRef.current);
+        saveMetaTimerRef.current = null;
       }
     };
   }, [books]);
+
+  useEffect(() => {
+    const flushMeta = () => {
+      if (saveMetaTimerRef.current !== null) {
+        window.clearTimeout(saveMetaTimerRef.current);
+        saveMetaTimerRef.current = null;
+      }
+      saveBooksMeta(booksRef.current);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushMeta();
+    };
+    window.addEventListener('pagehide', flushMeta);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushMeta);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
 
   const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
     setSettings((prev) => {
@@ -348,7 +371,11 @@ export default function App() {
     (index: number) => {
       if (audio.activeParagraph === index) {
         audio.togglePlayPause();
-      } else if (audio.status === 'playing' || audio.status === 'loading') {
+      } else if (
+        audio.status === 'playing' ||
+        audio.status === 'loading' ||
+        audio.status === 'buffering'
+      ) {
         audio.unlockAudioForIOS();
         void audio.playParagraph(index);
       } else {
@@ -362,7 +389,9 @@ export default function App() {
     (index: number) => {
       if (
         audio.activeParagraph === index &&
-        (audio.status === 'playing' || audio.status === 'loading')
+        (audio.status === 'playing' ||
+          audio.status === 'loading' ||
+          audio.status === 'buffering')
       ) {
         audio.togglePlayPause();
       } else {
@@ -957,7 +986,7 @@ export default function App() {
                   color: 'var(--accent-fg)',
                 }}
               >
-                {audio.status === 'loading' ? (
+                {audio.status === 'loading' || audio.status === 'buffering' ? (
                   <Loader2 className="h-5 w-5 animate-spin" />
                 ) : audio.status === 'playing' ? (
                   <Pause className="h-5 w-5" />
