@@ -4,6 +4,7 @@ import type {BookDocument, ReaderSettings} from '../types/reader';
 import {
   buildAudioCacheKey,
   getCachedAudio,
+  onAudioCacheCleared,
   putCachedAudioBackground,
 } from '../utils/audioCache';
 import {analyzeParagraphInContext} from '../utils/narrativeAnalyzer';
@@ -19,6 +20,7 @@ import {
   ContentBlockedError,
   isAbortError,
   MissingEngineConfigError,
+  normalizeGptSovitsText,
   RateLimitError,
   synthesizeGeminiDirect,
   synthesizeGptSovits,
@@ -72,6 +74,25 @@ const RATE_LIMIT_PREFETCH_COOLDOWN_MS = 25_000;
 const GEMINI_PREFETCH_PACE_MS = 650;
 const WARMUP_DEBOUNCE_MS = 450;
 const MAX_AUTO_429_RETRIES = 4;
+const FOREGROUND_TRANSIENT_BACKOFF_MS = 750;
+const PREFETCH_TRANSIENT_BACKOFF_MS = 900;
+
+function isTransientRetryableError(err: unknown): boolean {
+  if (!err) return false;
+  if (
+    isAbortError(err) ||
+    err instanceof MissingEngineConfigError ||
+    err instanceof ContentBlockedError ||
+    err instanceof RateLimitError
+  ) {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/API Key 无效|无权限|Safari 不允许|没有可朗读/.test(msg)) {
+    return false;
+  }
+  return true;
+}
 
 export function isEngineConfigured(s: ReaderSettings): boolean {
   if (s.ttsMode === 'gptsovits') {
@@ -97,6 +118,7 @@ function computeSynthesisCacheKey(
   s: ReaderSettings,
   overrideGeminiVoice?: string,
   contextualStyle = '',
+  bookDialect: BookDocument['dialect'] = 'mandarin',
 ): string {
   const emotionKey = [s.geminiDirect.stylePrompt.trim(), contextualStyle.trim()]
     .filter(Boolean)
@@ -104,12 +126,13 @@ function computeSynthesisCacheKey(
 
   if (s.ttsMode === 'gptsovits') {
     const endpointHint = `${s.customLocalTts.activePc}:${s.customLocalTts.endpointUrl.trim()}|${s.customLocalTts.secondaryEndpointUrl.trim()}`;
+    const localRefAndPrompt = `${s.geminiDirect.prebuiltVoice}|${s.customLocalTts.refAudioPath.trim()}|${s.customLocalTts.promptLang || 'zh'}|${s.customLocalTts.promptText.trim()}`;
     return buildAudioCacheKey({
       engine: `pc-backend:${s.geminiDirect.model}`,
       provider: 'pc-backend',
       model: s.geminiDirect.model,
-      voiceId: `${s.geminiDirect.prebuiltVoice}|${s.customLocalTts.refAudioPath.trim()}`,
-      language: s.customLocalTts.textLang || 'zh',
+      voiceId: localRefAndPrompt,
+      language: `${s.customLocalTts.textLang || 'zh'}:${bookDialect}`,
       emotion: emotionKey,
       speakerId: endpointHint,
       scriptMode: effectiveScriptMode,
@@ -126,7 +149,7 @@ function computeSynthesisCacheKey(
     provider: 'gemini',
     model: s.geminiDirect.model,
     voiceId: voice,
-    language: 'zh-CN',
+    language: bookDialect === 'cantonese' ? 'yue-HK' : 'zh-CN',
     emotion: emotionKey,
     scriptMode: effectiveScriptMode,
     outputFormat: 'wav',
@@ -161,6 +184,7 @@ function collectPrefetchTargets(
         settings,
         undefined,
         anchorContextualStyle,
+        book.dialect,
       );
       if (seenKeys.has(cacheKey)) continue;
       seenKeys.add(cacheKey);
@@ -188,6 +212,7 @@ function collectPrefetchTargets(
       settings,
       undefined,
       ctxStyle,
+      book.dialect,
     );
     if (seenKeys.has(cacheKey)) continue;
     seenKeys.add(cacheKey);
@@ -408,12 +433,17 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
   ]);
 
   useEffect(() => {
-    cancelPrefetch();
-  }, [
-    cancelPrefetch,
+    return onAudioCacheCleared(() => {
+      memoryBlobCacheRef.current.clear();
+      memoryCacheBytesRef.current = 0;
+      warmedBookKeysRef.current.clear();
+    });
+  }, []);
+
+  const synthSignature = [
     settings.ttsMode,
     settings.pitchOffset,
-    settings.scriptMode,
+    settings.scriptMode ? '1' : '0',
     settings.geminiDirect.apiKey,
     settings.geminiDirect.model,
     settings.geminiDirect.prebuiltVoice,
@@ -422,7 +452,32 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     settings.customLocalTts.secondaryEndpointUrl,
     settings.customLocalTts.activePc,
     settings.customLocalTts.refAudioPath,
-  ]);
+    settings.customLocalTts.promptText,
+    settings.customLocalTts.promptLang,
+    settings.customLocalTts.textLang,
+  ].join('|');
+  const prevSynthSignatureRef = useRef(synthSignature);
+
+  useEffect(() => {
+    const changed = prevSynthSignatureRef.current !== synthSignature;
+    prevSynthSignatureRef.current = synthSignature;
+    cancelPrefetch();
+    if (!changed) return;
+
+    // Never reuse a stale paused audio src from an older voice/engine when the user resumes
+    if (statusRef.current === 'paused') {
+      activeChunkStateRef.current = null;
+      if (audioRef.current) {
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+        audioRef.current.removeAttribute('src');
+      }
+      revokeCurrentObjectUrl();
+    } else if (statusRef.current === 'loading' || statusRef.current === 'buffering') {
+      // Immediately replace any in-flight old-voice request with the newly selected voice/engine
+      void playParagraphRef.current(activeParagraphRef.current);
+    }
+  }, [cancelPrefetch, revokeCurrentObjectUrl, synthSignature]);
 
   useEffect(() => {
     if (prevBookIdRef.current !== book.id) {
@@ -478,12 +533,14 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       contextualStyle = '',
     ): Promise<{blob: Blob; fromCache: boolean}> => {
       const currentSettings = settingsRef.current;
+      const currentDialect = bookRef.current.dialect;
       const cacheKey = computeSynthesisCacheKey(
         rawText,
         effectiveScriptMode,
         currentSettings,
         overrideGeminiVoice,
         contextualStyle,
+        currentDialect,
       );
 
       const memHit = memoryBlobCacheRef.current.get(cacheKey);
@@ -585,7 +642,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       if (currentSettings.ttsMode === 'gptsovits') {
         const upcomingTexts = currentBook.paragraphs
           .slice(anchorIndex + 1, anchorIndex + 19)
-          .map((p) => p.trim())
+          .map((p) => normalizeGptSovitsText(p, effectiveScriptMode))
           .filter(Boolean);
         if (upcomingTexts.length > 0) {
           triggerPcBackgroundPrefetch({
@@ -609,6 +666,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
               currentSettings,
               undefined,
               anchorContextualStyle,
+              currentBook.dialect,
             )
           : undefined);
 
@@ -669,29 +727,53 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
             }
           }
 
+          // Playback priority: yield while foreground playback is actively waiting for uncached audio
+          while (
+            !isStale() &&
+            (statusRef.current === 'loading' || statusRef.current === 'buffering')
+          ) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
           if (isStale()) return;
 
           const t0 = performance.now();
-          try {
-            await fetchParagraphAudioBlob(
-              target.text,
-              effectiveScriptMode,
-              'prefetch',
-              undefined,
-              target.contextualStyle,
-            );
-            recordPrefetchDone(slot, performance.now() - t0);
-          } catch (err) {
-            if (isAbortError(err) || prefetchEpochRef.current !== epoch) return;
-            console.warn('[清韵音频] 预加载失败（不影响当前播放）:', err);
-            if (err instanceof RateLimitError) {
-              prefetchCooldownUntilRef.current = Date.now() + RATE_LIMIT_PREFETCH_COOLDOWN_MS;
+          let succeeded = false;
+          for (let attempt = 0; attempt <= 1 && !succeeded; attempt += 1) {
+            if (isStale()) return;
+            try {
+              await fetchParagraphAudioBlob(
+                target.text,
+                effectiveScriptMode,
+                'prefetch',
+                undefined,
+                target.contextualStyle,
+              );
+              recordPrefetchDone(slot, performance.now() - t0);
+              succeeded = true;
+            } catch (err) {
+              if (isAbortError(err) || prefetchEpochRef.current !== epoch) return;
+              if (err instanceof RateLimitError) {
+                prefetchCooldownUntilRef.current = Date.now() + RATE_LIMIT_PREFETCH_COOLDOWN_MS;
+                console.warn('[清韵音频] 预加载触发 429 限流，进入退避冷却:', err.message);
+                return;
+              }
+              if (err instanceof ContentBlockedError) {
+                console.warn('[清韵音频] 预加载段被第三方审核拦截（跳过该预加载段）:', err.message);
+                succeeded = true;
+                break;
+              }
+              if (attempt === 0 && isTransientRetryableError(err)) {
+                const backoffMs = PREFETCH_TRANSIENT_BACKOFF_MS * Math.pow(2, attempt);
+                console.warn(
+                  `[清韵音频] 预加载临时异常，${backoffMs}ms 后退避重试一次:`,
+                  err,
+                );
+                await new Promise((r) => setTimeout(r, backoffMs));
+                continue;
+              }
+              console.warn('[清韵音频] 预加载失败（不影响当前播放）:', err);
+              return;
             }
-            if (err instanceof ContentBlockedError) {
-              // Do not abort prefetch worker silently for unrelated subsequent paragraphs
-              continue;
-            }
-            return;
           }
         }
       };
@@ -723,6 +805,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       effectiveScriptMode: boolean,
       userInitiatedStartAt: number | null,
       retryAttempt = 0,
+      transientRetryCount = 0,
     ) => {
       const currentSettings = settingsRef.current;
       const chunkText = chunks[chunkIndex]?.trim();
@@ -764,6 +847,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         currentSettings,
         undefined,
         contextualStyle,
+        targetBook.dialect,
       );
       const remainingChunks = chunks.slice(chunkIndex + 1);
 
@@ -917,9 +1001,31 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
               effectiveScriptMode,
               null,
               retryAttempt + 1,
+              transientRetryCount,
             );
             return;
           }
+        }
+
+        // Transient network / timeout single backoff retry before entering error state
+        if (transientRetryCount < 1 && isTransientRetryableError(err)) {
+          const backoffMs = FOREGROUND_TRANSIENT_BACKOFF_MS * Math.pow(2, transientRetryCount);
+          console.warn(`[清韵音频] 当前段合成临时异常，${backoffMs}ms 后自动退避重试一次:`, err);
+          setStatus('buffering');
+          await new Promise((r) => setTimeout(r, backoffMs));
+          if (playbackSessionRef.current !== sessionId) return;
+          await playChunkAtIndex(
+            targetBook,
+            paragraphIndex,
+            chunks,
+            chunkIndex,
+            sessionId,
+            effectiveScriptMode,
+            null,
+            retryAttempt,
+            transientRetryCount + 1,
+          );
+          return;
         }
 
         console.error('[清韵音频] 合成或播放失败:', err);
@@ -1074,6 +1180,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           currentSettings,
           undefined,
           ctxStyle,
+          targetBook.dialect,
         );
         const fullInL1OrFlight =
           memoryBlobCacheRef.current.has(fullCacheKey) ||
@@ -1091,6 +1198,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
               currentSettings,
               undefined,
               ctxStyle,
+              targetBook.dialect,
             );
             const firstChunkReadyOrInFlight =
               memoryBlobCacheRef.current.has(firstChunkKey) ||
@@ -1181,6 +1289,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       settings,
       undefined,
       warmupCtxStyle,
+      book.dialect,
     );
     const warmupKey = computeSynthesisCacheKey(
       warmupText,
@@ -1188,6 +1297,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       settings,
       undefined,
       warmupCtxStyle,
+      book.dialect,
     );
     const bookWarmupId = `${book.id}|${warmupKey}`;
 

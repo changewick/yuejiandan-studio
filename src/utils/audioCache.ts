@@ -120,7 +120,41 @@ function touchCacheEntryLru(db: IDBDatabase, key: string, size: number): void {
   }
 }
 
+const cacheClearListeners = new Set<() => void>();
+
+export function onAudioCacheCleared(listener: () => void): () => void {
+  cacheClearListeners.add(listener);
+  return () => {
+    cacheClearListeners.delete(listener);
+  };
+}
+
+export function isCurrentSchemaKey(key: string): boolean {
+  return key.startsWith(`${CACHE_SCHEMA_VERSION}|`);
+}
+
+function deleteInvalidatedEntryBackground(db: IDBDatabase, key: string): void {
+  lastTouchAt.delete(key);
+  try {
+    const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite');
+    tx.objectStore(STORE_NAME).delete(key);
+    tx.objectStore(META_STORE).delete(key);
+  } catch {
+    // Non-fatal background cleanup
+  }
+}
+
 export async function getCachedAudio(key: string): Promise<Blob | null> {
+  if (!isCurrentSchemaKey(key)) {
+    try {
+      const db = await openDb();
+      deleteInvalidatedEntryBackground(db, key);
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   try {
     const db = await openDb();
     const blob = await new Promise<Blob | null>((resolve, reject) => {
@@ -150,22 +184,28 @@ function scheduleEviction(db: IDBDatabase): void {
     const clipStore = tx.objectStore(STORE_NAME);
     const metaStore = tx.objectStore(META_STORE);
     const index = metaStore.index('updatedAt');
-    const metas: CachedAudioMeta[] = [];
+    const validMetas: CachedAudioMeta[] = [];
     let totalBytes = 0;
 
     index.openCursor().onsuccess = (ev) => {
       const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null> | null)?.result ?? null;
       if (cursor) {
         const val = cursor.value as CachedAudioMeta;
-        totalBytes += val.size ?? 0;
-        metas.push(val);
+        if (!isCurrentSchemaKey(val.key)) {
+          clipStore.delete(val.key);
+          metaStore.delete(val.key);
+          lastTouchAt.delete(val.key);
+        } else {
+          totalBytes += val.size ?? 0;
+          validMetas.push(val);
+        }
         cursor.continue();
         return;
       }
 
-      let remainingCount = metas.length;
+      let remainingCount = validMetas.length;
       let remainingBytes = totalBytes;
-      for (const item of metas) {
+      for (const item of validMetas) {
         if (remainingCount <= MAX_CACHE_ENTRIES && remainingBytes <= MAX_CACHE_BYTES) {
           break;
         }
@@ -250,8 +290,9 @@ export async function getAudioCacheStats(): Promise<{count: number; bytes: numbe
     });
 
     if (metaRows.length > 0) {
-      const bytes = metaRows.reduce((sum, r) => sum + (r.size ?? 0), 0);
-      return {count: metaRows.length, bytes};
+      const validRows = metaRows.filter((r) => isCurrentSchemaKey(r.key));
+      const bytes = validRows.reduce((sum, r) => sum + (r.size ?? 0), 0);
+      return {count: validRows.length, bytes};
     }
 
     const legacyCount = await new Promise<number>((resolve) => {
@@ -268,6 +309,14 @@ export async function getAudioCacheStats(): Promise<{count: number; bytes: numbe
 }
 
 export async function clearAudioCache(): Promise<void> {
+  lastTouchAt.clear();
+  for (const listener of cacheClearListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  }
   try {
     const db = await openDb();
     await new Promise<void>((resolve) => {

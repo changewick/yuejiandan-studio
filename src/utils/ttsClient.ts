@@ -400,6 +400,44 @@ const GEMINI_BLOCK_FINISH_REASONS = new Set([
   'IMAGE_SAFETY',
 ]);
 
+const GEMINI_REQUEST_TIMEOUT_MS = 22_000;
+
+function createCombinedTimedSignal(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): {signal: AbortSignal; didTimeout: () => boolean; cleanup: () => void} {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onCallerAbort = () => {
+    clearTimeout(timer);
+    controller.abort();
+  };
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, {once: true});
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
 async function requestGeminiModel(params: {
   apiKey: string;
   model: GeminiTtsModel;
@@ -407,6 +445,7 @@ async function requestGeminiModel(params: {
   spokenText: string;
   style: string;
   useDirectVoiceField?: boolean;
+  timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<Blob> {
   if (params.signal?.aborted) {
@@ -444,20 +483,32 @@ async function requestGeminiModel(params: {
     },
   };
 
+  const timed = createCombinedTimedSignal(
+    params.signal,
+    params.timeoutMs ?? GEMINI_REQUEST_TIMEOUT_MS,
+  );
   let res: Response;
   try {
     res = await fetch(url, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
-      signal: params.signal,
+      signal: timed.signal,
     });
   } catch (err) {
-    if (params.signal?.aborted || isAbortError(err)) {
+    timed.cleanup();
+    if (params.signal?.aborted) {
+      throw createAbortError();
+    }
+    if (timed.didTimeout()) {
+      throw new Error('连接 Google Gemini 语音服务超时，请检查手机当前网络后重试。');
+    }
+    if (isAbortError(err)) {
       throw createAbortError();
     }
     throw new Error('无法连接 Google Gemini 接口，请检查手机当前网络后重试。');
   }
+  timed.cleanup();
 
   const data = (await res.json().catch(() => null)) as {
     promptFeedback?: {
@@ -742,40 +793,18 @@ export function getOrderedPcEndpoints(config: CustomLocalTtsConfig): PcEndpointC
   return [...healthy, ...cooling];
 }
 
-function createCombinedTimedSignal(
-  callerSignal: AbortSignal | undefined,
-  timeoutMs: number,
-): {signal: AbortSignal; didTimeout: () => boolean; cleanup: () => void} {
-  const controller = new AbortController();
-  let timedOut = false;
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  const onCallerAbort = () => {
-    clearTimeout(timer);
-    controller.abort();
-  };
-
-  if (callerSignal) {
-    if (callerSignal.aborted) {
-      clearTimeout(timer);
-      controller.abort();
-    } else {
-      callerSignal.addEventListener('abort', onCallerAbort, {once: true});
+export function normalizeGptSovitsText(rawText: string, scriptMode: boolean): string {
+  let cleanText = rawText.trim();
+  if (scriptMode) {
+    const parsed = parseScreenplayParagraph(cleanText);
+    if (parsed.hasCues) {
+      cleanText = parsed.spokenText
+        .replace(/<(breath|laugh|gasp)>/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
     }
   }
-
-  return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    cleanup: () => {
-      clearTimeout(timer);
-      callerSignal?.removeEventListener('abort', onCallerAbort);
-    },
-  };
+  return cleanText;
 }
 
 export async function synthesizeGptSovits(params: {
@@ -800,17 +829,7 @@ export async function synthesizeGptSovits(params: {
     throw new MissingEngineConfigError('gptsovits');
   }
 
-  let cleanText = params.text.trim();
-  if (params.scriptMode) {
-    const parsed = parseScreenplayParagraph(cleanText);
-    if (parsed.hasCues) {
-      cleanText = parsed.spokenText
-        .replace(/<(breath|laugh|gasp)>/gi, '')
-        .replace(/\s{2,}/g, ' ')
-        .trim();
-    }
-  }
-
+  const cleanText = normalizeGptSovitsText(params.text, params.scriptMode);
   if (!cleanText) {
     throw new Error('当前段落没有可朗读的台词正文。');
   }
@@ -904,7 +923,8 @@ export async function synthesizeGptSovits(params: {
       recordTtsNetworkRequest(performance.now() - t0);
 
       if (!rawBlob.type || rawBlob.type === 'application/octet-stream') {
-        return new Blob([rawBlob], {type: 'audio/wav'});
+        const bytes = new Uint8Array(await rawBlob.arrayBuffer());
+        return buildValidatedAudioBlob(bytes, undefined);
       }
       return rawBlob;
     } catch (err) {
