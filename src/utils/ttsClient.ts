@@ -329,19 +329,15 @@ function isGemini38Model(model: GeminiTtsModel): boolean {
 }
 
 /**
- * Fallback chain prioritizes fast, high-quota free models:
- * - If primary is 3.8-flash-lite-tts -> tries 2.5-flash-preview-tts (separate RPM bucket!) -> 3.8-flash-tts
- * - If primary is 3.8-flash-tts -> tries 3.8-flash-lite-tts -> 2.5-flash-preview-tts
- * - If primary is 2.5-flash-preview-tts -> tries 3.8-flash-lite-tts -> 3.8-flash-tts
+ * Fallback chain rotates mutually between the two Gemini 3.8 TTS quota buckets on 429:
+ * - If primary is gemini-3.8-flash-lite-tts -> falls back to gemini-3.8-flash-tts
+ * - If primary is gemini-3.8-flash-tts -> falls back to gemini-3.8-flash-lite-tts
  */
 function getModelFallbackChain(primary: GeminiTtsModel): GeminiTtsModel[] {
-  if (primary === 'gemini-3.8-flash-lite-tts') {
-    return ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts'];
-  }
   if (primary === 'gemini-3.8-flash-tts') {
-    return ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+    return ['gemini-3.8-flash-lite-tts'];
   }
-  return ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+  return ['gemini-3.8-flash-tts'];
 }
 
 function buildPitchDescriptor(pitchOffset: number): string {

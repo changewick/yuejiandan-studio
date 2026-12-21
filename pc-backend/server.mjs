@@ -172,14 +172,135 @@ function ensureCacheDir() {
   }
 }
 
-export function loadConfig() {
-  if (!existsSync(CONFIG_PATH)) {
+const VALID_GEMINI_MODELS = new Set([
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+]);
+
+const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const PROXY_FORWARDING_HEADER_SET = new Set([
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-forwarded-port',
+  'forwarded',
+  'x-real-ip',
+  'via',
+  'cf-connecting-ip',
+  'true-client-ip',
+]);
+
+export function normalizeGeminiModel(raw) {
+  const model = String(raw || '').trim();
+  return VALID_GEMINI_MODELS.has(model) ? model : 'gemini-3.8-flash-lite-tts';
+}
+
+export function isLoopbackHostHeader(rawHost) {
+  const trimmed = String(rawHost || '').trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(`http://${trimmed}`);
+    return LOOPBACK_HOSTNAMES.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isLoopbackUrlOrigin(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:') return false;
+    return LOOPBACK_HOSTNAMES.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isAdminRoute(pathname) {
+  const p = String(pathname || '/').replace(/\/+$/, '') || '/';
+  return (
+    p === '/' ||
+    p === '/api/config' ||
+    p === '/api/clear-cache' ||
+    p === '/api/shutdown' ||
+    (p.startsWith('/api/') && p !== '/api/tts')
+  );
+}
+
+/**
+ * Verifies that an admin request comes directly from the local machine (127.0.0.1 / localhost / ::1)
+ * and NOT through Tailscale Serve, reverse proxies, DNS rebinding, or cross-origin webpages.
+ */
+export function isDirectLocalAdminRequest(req) {
+  const remoteAddr = String(req?.socket?.remoteAddress || '').trim();
+  if (!LOOPBACK_IPS.has(remoteAddr)) {
+    return false;
+  }
+
+  const headers = req?.headers || {};
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    if (rawVal === undefined || rawVal === null || rawVal === '') continue;
+    const key = rawKey.toLowerCase();
+    if (
+      PROXY_FORWARDING_HEADER_SET.has(key) ||
+      key.startsWith('tailscale-') ||
+      key.startsWith('x-tailscale-')
+    ) {
+      return false;
+    }
+  }
+
+  if (!isLoopbackHostHeader(headers.host)) {
+    return false;
+  }
+
+  if (headers.origin !== undefined && !isLoopbackUrlOrigin(headers.origin)) {
+    return false;
+  }
+
+  if (headers.referer !== undefined && !isLoopbackUrlOrigin(headers.referer)) {
+    return false;
+  }
+
+  if (String(headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Tightened headers for admin routes (/, /api/config, /api/clear-cache, /api/shutdown):
+ * Never emits wildcard Access-Control-Allow-Origin: *; only echoes local loopback Origin.
+ */
+export function buildAdminHeaders(req, extraHeaders = {}) {
+  const headers = {
+    'Cache-Control': 'no-store',
+    'X-Frame-Options': 'DENY',
+    ...extraHeaders,
+  };
+  const origin = req?.headers?.origin;
+  if (origin && isLoopbackUrlOrigin(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers['Vary'] = 'Origin';
+    headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type';
+  }
+  return headers;
+}
+
+export function loadConfig(configPath = CONFIG_PATH) {
+  if (!existsSync(configPath)) {
     return {...DEFAULT_CONFIG};
   }
   try {
-    const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8'));
+    const parsed = JSON.parse(readFileSync(configPath, 'utf-8'));
     const merged = {...DEFAULT_CONFIG, ...parsed};
     merged.engineMode = normalizeEngineMode(merged.engineMode);
+    merged.geminiModel = normalizeGeminiModel(merged.geminiModel);
     if (typeof merged.httpProxy === 'string') {
       merged.httpProxy = normalizeProxyUrl(merged.httpProxy);
     }
@@ -189,18 +310,32 @@ export function loadConfig() {
   }
 }
 
-function saveConfig(patch) {
-  const current = loadConfig();
+export function saveConfig(patch, configPath = CONFIG_PATH) {
+  const current = loadConfig(configPath);
   const next = {...current, ...patch};
+  delete next.clearGeminiApiKey;
   next.engineMode = normalizeEngineMode(next.engineMode);
+  next.geminiModel = normalizeGeminiModel(next.geminiModel);
   if (typeof next.tailscaleUrl === 'string') {
     next.tailscaleUrl = next.tailscaleUrl.trim().replace(/\/+$/, '');
   }
   if (typeof next.httpProxy === 'string') {
     next.httpProxy = normalizeProxyUrl(next.httpProxy);
   }
-  if (typeof next.geminiApiKey === 'string') {
-    next.geminiApiKey = next.geminiApiKey.trim();
+  if (patch?.clearGeminiApiKey === true) {
+    next.geminiApiKey = '';
+  } else if (typeof patch?.geminiApiKey === 'string') {
+    const trimmedKey = patch.geminiApiKey.trim();
+    if (trimmedKey.toUpperCase() === 'CLEAR') {
+      next.geminiApiKey = '';
+    } else if (trimmedKey.length > 0) {
+      next.geminiApiKey = trimmedKey;
+    } else {
+      // Blank password input from dashboard keeps existing saved API key intact
+      next.geminiApiKey = current.geminiApiKey;
+    }
+  } else {
+    next.geminiApiKey = current.geminiApiKey;
   }
   if (typeof next.gptSovitsUrls === 'string') {
     next.gptSovitsUrls = next.gptSovitsUrls.trim();
@@ -209,7 +344,7 @@ function saveConfig(patch) {
       next.gptSovitsUrl = parsedList[0];
     }
   }
-  writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf-8');
+  writeFileSync(configPath, JSON.stringify(next, null, 2), 'utf-8');
   geminiCooldownUntil.clear();
   localGpuSkipUntil.clear();
   cachedGpuStatus = {value: null, expiresAt: 0};
@@ -916,14 +1051,13 @@ function pcm16ToWavBuffer(pcmBuf, sampleRate = 24000) {
   return Buffer.concat([header, pcmBuf]);
 }
 
-function getGeminiModelOrder(primary) {
-  const all = [
-    primary || 'gemini-3.8-flash-lite-tts',
-    'gemini-2.5-flash-preview-tts',
-    'gemini-3.8-flash-tts',
-    'gemini-3.8-flash-lite-tts',
-  ];
-  const unique = Array.from(new Set(all));
+export function getGeminiModelOrder(primary) {
+  const normalizedPrimary = normalizeGeminiModel(primary);
+  const fallback =
+    normalizedPrimary === 'gemini-3.8-flash-tts'
+      ? 'gemini-3.8-flash-lite-tts'
+      : 'gemini-3.8-flash-tts';
+  const unique = [normalizedPrimary, fallback];
   const now = Date.now();
   const ready = unique.filter((m) => (geminiCooldownUntil.get(m) || 0) <= now);
   return ready.length > 0 ? ready : unique;
@@ -1565,7 +1699,7 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
         </div>
         <div class="field">
           <label>Gemini 免费 API Key（AIza...）</label>
-          <input name="geminiApiKey" type="password" placeholder="粘贴 AIza... 开头的免费 Key" value="${escapeHtml(cfg.geminiApiKey)}" />
+          <input name="geminiApiKey" type="password" autocomplete="off" placeholder="${cfg.geminiApiKey ? '已安全保存密钥（留空保持不变；填新 Key 覆盖；填 CLEAR 清空）' : '粘贴 AIza... 开头的免费 Key'}" value="" />
         </div>
         <div class="field">
           <label>本机网络代理地址（Clash / v2ray 端口，选填）</label>
@@ -1576,7 +1710,6 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
           <label>首选 Gemini 免费模型</label>
           <select name="geminiModel">
             <option value="gemini-3.8-flash-lite-tts" ${cfg.geminiModel === 'gemini-3.8-flash-lite-tts' ? 'selected' : ''}>gemini-3.8-flash-lite-tts（最快 · 推荐）</option>
-            <option value="gemini-2.5-flash-preview-tts" ${cfg.geminiModel === 'gemini-2.5-flash-preview-tts' ? 'selected' : ''}>gemini-2.5-flash-preview-tts（高兼容）</option>
             <option value="gemini-3.8-flash-tts" ${cfg.geminiModel === 'gemini-3.8-flash-tts' ? 'selected' : ''}>gemini-3.8-flash-tts（旗舰高表现）</option>
           </select>
         </div>
@@ -1665,8 +1798,9 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
         msg.textContent = '✅ 已保存到本机 config.json！';
         setTimeout(() => location.reload(), 600);
       } else {
+        const errData = await r.json().catch(() => ({}));
         msg.style.color = '#B91C1C';
-        msg.textContent = '❌ 保存失败';
+        msg.textContent = '❌ 保存失败：' + (errData.error || r.status);
       }
     });
 
@@ -1713,7 +1847,13 @@ export function renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort}) {
     }
 
     async function clearCache() {
-      await fetch('/api/clear-cache', {method: 'POST'});
+      const r = await fetch('/api/clear-cache', {method: 'POST'});
+      if (!r.ok) {
+        const errData = await r.json().catch(() => ({}));
+        msg.style.color = '#B91C1C';
+        msg.textContent = '❌ 清理缓存失败：' + (errData.error || r.status);
+        return;
+      }
       location.reload();
     }
   </script>
@@ -1750,13 +1890,23 @@ function readJsonBody(req) {
   });
 }
 
+const ADMIN_FORBIDDEN_ERROR =
+  '管理接口仅限本机直连访问 (127.0.0.1 / localhost)，禁止通过反向代理或跨域调用';
+
 export function startPcServer(options = {}) {
   const normalizedOpts =
     typeof options === 'number'
-      ? {port: options, autoOpenBrowser: false}
+      ? {
+          port: options,
+          autoOpenBrowser: false,
+          configPath: CONFIG_PATH,
+          exitOnShutdown: true,
+        }
       : {
-          port: options.port || DEFAULT_PORT,
+          port: options.port ?? DEFAULT_PORT,
           autoOpenBrowser: Boolean(options.autoOpenBrowser),
+          configPath: options.configPath || CONFIG_PATH,
+          exitOnShutdown: options.exitOnShutdown !== false,
         };
 
   let activePort = normalizedOpts.port;
@@ -1765,15 +1915,29 @@ export function startPcServer(options = {}) {
   void probeTailscaleDomain();
 
   const server = createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://127.0.0.1:${activePort || DEFAULT_PORT}`);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
     if (req.method === 'OPTIONS') {
+      if (isAdminRoute(path)) {
+        if (!isDirectLocalAdminRequest(req)) {
+          res.writeHead(
+            403,
+            buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+          );
+          res.end(JSON.stringify({error: ADMIN_FORBIDDEN_ERROR}));
+          return;
+        }
+        res.writeHead(204, buildAdminHeaders(req));
+        res.end();
+        return;
+      }
       res.writeHead(204, CORS_HEADERS);
       res.end();
       return;
     }
 
-    const cfg = loadConfig();
-    const url = new URL(req.url || '/', `http://127.0.0.1:${activePort}`);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const cfg = loadConfig(normalizedOpts.configPath);
 
     if (req.method === 'GET' && path === '/health') {
       const gpu = await detectLocalGpuStatus(cfg);
@@ -1822,37 +1986,71 @@ export function startPcServer(options = {}) {
     }
 
     if (req.method === 'POST' && path === '/api/shutdown') {
-      const remoteAddr = req.socket?.remoteAddress || '';
-      if (remoteAddr !== '127.0.0.1' && remoteAddr !== '::1' && remoteAddr !== '::ffff:127.0.0.1') {
-        res.writeHead(403, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
-        res.end(JSON.stringify({error: 'Forbidden'}));
+      if (!isDirectLocalAdminRequest(req)) {
+        res.writeHead(
+          403,
+          buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+        );
+        res.end(JSON.stringify({error: ADMIN_FORBIDDEN_ERROR}));
         return;
       }
-      res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+      res.writeHead(
+        200,
+        buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+      );
       res.end(JSON.stringify({ok: true}));
       console.log('[系统] 收到新版后端接管请求，正在平滑退出旧进程…');
       clearProxyTunnelPool();
-      server.close(() => process.exit(0));
-      setTimeout(() => process.exit(0), 500);
+      if (normalizedOpts.exitOnShutdown) {
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 500);
+      } else {
+        server.close();
+      }
       return;
     }
 
     if (req.method === 'POST' && path === '/api/config') {
+      if (!isDirectLocalAdminRequest(req)) {
+        res.writeHead(
+          403,
+          buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+        );
+        res.end(JSON.stringify({error: ADMIN_FORBIDDEN_ERROR}));
+        return;
+      }
       try {
         const body = await readJsonBody(req);
-        saveConfig(body);
-        res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+        saveConfig(body, normalizedOpts.configPath);
+        res.writeHead(
+          200,
+          buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+        );
         res.end(JSON.stringify({ok: true}));
       } catch (err) {
-        res.writeHead(400, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+        res.writeHead(
+          400,
+          buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+        );
         res.end(JSON.stringify({error: err.message}));
       }
       return;
     }
 
     if (req.method === 'POST' && path === '/api/clear-cache') {
+      if (!isDirectLocalAdminRequest(req)) {
+        res.writeHead(
+          403,
+          buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+        );
+        res.end(JSON.stringify({error: ADMIN_FORBIDDEN_ERROR}));
+        return;
+      }
       clearDiskCache();
-      res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8'});
+      res.writeHead(
+        200,
+        buildAdminHeaders(req, {'Content-Type': 'application/json; charset=utf-8'}),
+      );
       res.end(JSON.stringify({ok: true}));
       return;
     }
@@ -1879,7 +2077,10 @@ export function startPcServer(options = {}) {
       const gpuStatus = await detectLocalGpuStatus(cfg);
       const cacheStats = getDiskCacheStats();
       const html = renderDashboardHtml({cfg, gpuStatus, cacheStats, activePort});
-      res.writeHead(200, {...CORS_HEADERS, 'Content-Type': 'text/html; charset=utf-8'});
+      res.writeHead(
+        200,
+        buildAdminHeaders(req, {'Content-Type': 'text/html; charset=utf-8'}),
+      );
       res.end(html);
       return;
     }
@@ -2013,6 +2214,10 @@ export function startPcServer(options = {}) {
   });
 
   server.listen(activePort, '127.0.0.1', () => {
+    const addr = server.address();
+    if (addr && typeof addr === 'object' && addr.port) {
+      activePort = addr.port;
+    }
     const localUrl = `http://127.0.0.1:${activePort}`;
     console.log(`\n========================================================`);
     console.log(`  清韵听书 · 极速语音后端 ${BACKEND_VERSION} 已启动: ${localUrl}`);

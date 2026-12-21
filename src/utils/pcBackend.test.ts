@@ -1,23 +1,30 @@
 import {afterEach, describe, expect, it} from 'bun:test';
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 // @ts-ignore JS module imported cleanly by Bun and Node
+import cloudflareWorker from '../../cloudflare-worker/worker.js';
+// @ts-ignore JS module imported cleanly by Bun and Node
 import {
   BACKEND_VERSION,
   clearProxyTunnelPool,
+  getGeminiModelOrder,
   httpRequestBuffer,
+  loadConfig,
+  normalizeGeminiModel,
   normalizeProxyUrl,
   parseLocalGptSovitsUrls,
   resetLocalGpuProbeCache,
+  startPcServer,
   synthesizeGeminiOnPc,
   synthesizeWithCascade,
   trySynthesizeLocalGpu,
 } from '../../pc-backend/server.mjs';
+import {DEFAULT_SETTINGS, parseEndpointBindingParams} from './storage';
 
 async function getUnusedPort(): Promise<number> {
   return await new Promise((resolve, reject) => {
@@ -387,3 +394,174 @@ describe('pc-backend multi-GPU failover, negative cache, and zero-Edge engineMod
     }
   });
 });
+
+describe('pc-backend security hardening, model cleanup & Cloudflare Worker binding alignment', () => {
+  it('never leaks plaintext geminiApiKey on GET /, blocks proxied/cross-origin admin calls, and tightens admin CORS', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'qingyun-sec-'));
+    const cfgPath = join(tmpDir, 'config.json');
+    const secretKey = 'AIzaTestSecretKeyShouldNeverLeak999';
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        geminiApiKey: secretKey,
+        geminiModel: 'gemini-3.8-flash-lite-tts',
+        geminiVoice: 'Leda',
+        gptSovitsUrls: '',
+        kokoroUrl: '',
+      }),
+      'utf-8',
+    );
+
+    const srv = startPcServer({
+      port: 0,
+      autoOpenBrowser: false,
+      configPath: cfgPath,
+      exitOnShutdown: false,
+    });
+
+    try {
+      if (!srv.listening) {
+        await new Promise<void>((r) => srv.once('listening', () => r()));
+      }
+      const port = (srv.address() as net.AddressInfo).port;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      // 1. GET / must NEVER echo plaintext geminiApiKey and must NOT expose wildcard CORS
+      const dashRes = await httpRequestBuffer(`${baseUrl}/`, {method: 'GET'});
+      expect(dashRes.status).toBe(200);
+      const html = dashRes.buffer.toString('utf-8');
+      expect(html).not.toContain(secretKey);
+      expect(html).toContain('value=""');
+      expect(dashRes.headers['access-control-allow-origin']).toBeUndefined();
+      expect(dashRes.headers['cache-control']).toBe('no-store');
+      expect(dashRes.headers['x-frame-options']).toBe('DENY');
+
+      // 2. Proxied requests (X-Forwarded-For / Tailscale headers / non-loopback Host) are rejected with 403
+      for (const route of ['/api/config', '/api/clear-cache', '/api/shutdown']) {
+        const forwardedRes = await httpRequestBuffer(`${baseUrl}${route}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': '100.64.0.12',
+          },
+          body: '{}',
+        });
+        expect(forwardedRes.status).toBe(403);
+        expect(forwardedRes.headers['access-control-allow-origin']).toBeUndefined();
+
+        const tailscaleRes = await httpRequestBuffer(`${baseUrl}${route}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Tailscale-User-Login': 'someone@example.com',
+          },
+          body: '{}',
+        });
+        expect(tailscaleRes.status).toBe(403);
+
+        const crossOriginRes = await httpRequestBuffer(`${baseUrl}${route}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://attacker.example',
+          },
+          body: '{}',
+        });
+        expect(crossOriginRes.status).toBe(403);
+        expect(crossOriginRes.headers['access-control-allow-origin']).toBeUndefined();
+      }
+
+      // 3. Admin OPTIONS preflight from cross-site Origin is rejected without wildcard CORS
+      const evilOptions = await httpRequestBuffer(`${baseUrl}/api/config`, {
+        method: 'OPTIONS',
+        headers: {Origin: 'https://attacker.example'},
+      });
+      expect(evilOptions.status).toBe(403);
+      expect(evilOptions.headers['access-control-allow-origin']).toBeUndefined();
+
+      // 4. Direct local POST /api/config with blank geminiApiKey preserves existing stored key and echoes local Origin
+      const localSaveBlank = await httpRequestBuffer(`${baseUrl}/api/config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({geminiApiKey: '', geminiVoice: 'Zephyr'}),
+      });
+      expect(localSaveBlank.status).toBe(200);
+      expect(localSaveBlank.headers['access-control-allow-origin']).toBe(baseUrl);
+      const afterBlank = loadConfig(cfgPath);
+      expect(afterBlank.geminiApiKey).toBe(secretKey);
+      expect(afterBlank.geminiVoice).toBe('Zephyr');
+
+      // 5. Explicit CLEAR clears stored key
+      const localClearKey = await httpRequestBuffer(`${baseUrl}/api/config`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', Origin: baseUrl},
+        body: JSON.stringify({geminiApiKey: 'CLEAR'}),
+      });
+      expect(localClearKey.status).toBe(200);
+      expect(loadConfig(cfgPath).geminiApiKey).toBe('');
+
+      // 6. Direct local POST /api/shutdown succeeds when unproxied from 127.0.0.1
+      const localShutdown = await httpRequestBuffer(`${baseUrl}/api/shutdown`, {
+        method: 'POST',
+      });
+      expect(localShutdown.status).toBe(200);
+    } finally {
+      srv.close();
+      rmSync(tmpDir, {recursive: true, force: true});
+    }
+  });
+
+  it('uses mutual 429 fallback between gemini-3.8-flash-lite-tts and gemini-3.8-flash-tts only', () => {
+    expect(normalizeGeminiModel('retired-legacy-model')).toBe('gemini-3.8-flash-lite-tts');
+    expect(getGeminiModelOrder('gemini-3.8-flash-lite-tts')).toEqual([
+      'gemini-3.8-flash-lite-tts',
+      'gemini-3.8-flash-tts',
+    ]);
+    expect(getGeminiModelOrder('gemini-3.8-flash-tts')).toEqual([
+      'gemini-3.8-flash-tts',
+      'gemini-3.8-flash-lite-tts',
+    ]);
+  });
+
+  it('unifies Cloudflare Worker landing bind links with storage.ts parseEndpointBindingParams', async () => {
+    const workerOrigin = 'https://qingyun-tts.demo.workers.dev';
+    const resp = await cloudflareWorker.fetch(new Request(`${workerOrigin}/`));
+    expect(resp.status).toBe(200);
+    const html = await resp.text();
+
+    const hrefMatches = Array.from(html.matchAll(/href="([^"]+)"/g)).map((m) => m[1]);
+    expect(hrefMatches.length).toBeGreaterThanOrEqual(2);
+
+    // Primary button binds backup slot (pc2) via unified ?bindLocal=...&slot=pc2
+    const backupHref = new URL(hrefMatches[0]);
+    expect(backupHref.searchParams.get('bindLocal')).toBe(workerOrigin);
+    expect(backupHref.searchParams.get('slot')).toBe('pc2');
+
+    const parsedBackup = parseEndpointBindingParams(backupHref.search, DEFAULT_SETTINGS);
+    expect(parsedBackup).not.toBeNull();
+    expect(parsedBackup!.nextSettings.ttsMode).toBe('gptsovits');
+    expect(parsedBackup!.nextSettings.customLocalTts.secondaryEndpointUrl).toBe(workerOrigin);
+    expect(parsedBackup!.nextSettings.customLocalTts.activePc).toBe('pc2');
+    expect(parsedBackup!.cleanedQuery).toBe('');
+
+    // Secondary button binds primary slot (pc1) via unified ?bindLocal=...&slot=pc1
+    const primaryHref = new URL(hrefMatches[1]);
+    const parsedPrimary = parseEndpointBindingParams(primaryHref.search, DEFAULT_SETTINGS);
+    expect(parsedPrimary).not.toBeNull();
+    expect(parsedPrimary!.nextSettings.customLocalTts.endpointUrl).toBe(workerOrigin);
+    expect(parsedPrimary!.nextSettings.customLocalTts.activePc).toBe('pc1');
+
+    // Backward-compat: legacy deployed workers with ?bindSlot=cloud&url=... still bind cleanly
+    const parsedLegacy = parseEndpointBindingParams(
+      `?bindSlot=cloud&url=${encodeURIComponent(workerOrigin)}&name=Cloud`,
+      DEFAULT_SETTINGS,
+    );
+    expect(parsedLegacy).not.toBeNull();
+    expect(parsedLegacy!.nextSettings.customLocalTts.secondaryEndpointUrl).toBe(workerOrigin);
+    expect(parsedLegacy!.nextSettings.customLocalTts.activePc).toBe('pc2');
+  });
+});
+

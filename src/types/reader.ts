@@ -8,7 +8,6 @@ export type TtsEngineMode = 'gemini' | 'gptsovits';
 
 export type GeminiTtsModel =
   | 'gemini-3.8-flash-lite-tts'
-  | 'gemini-2.5-flash-preview-tts'
   | 'gemini-3.8-flash-tts';
 
 export type GptSovitsLang = 'zh' | 'yue' | 'en' | 'auto';

@@ -117,7 +117,7 @@ describe('audioCache v2 key isolation, schema invalidation & clear notification'
     expect(isCurrentSchemaKey('v1|legacy-key')).toBe(false);
     expect(buildAudioCacheKey({...base, scriptMode: false})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, provider: 'pc-backend'})).not.toBe(k1);
-    expect(buildAudioCacheKey({...base, model: 'gemini-2.5-flash-preview-tts'})).not.toBe(k1);
+    expect(buildAudioCacheKey({...base, model: 'gemini-3.8-flash-tts'})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, language: 'yue'})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, emotion: '低沉冷静'})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, voiceId: 'Zephyr'})).not.toBe(k1);

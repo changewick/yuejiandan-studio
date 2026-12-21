@@ -567,17 +567,23 @@ export function saveExtendedVoices(voices: ExtendedVoiceItem[]): void {
   }
 }
 
-export function consumeLocalEndpointBinding(
+export function parseEndpointBindingParams(
+  rawSearch: string,
   currentSettings: ReaderSettings,
-): {nextSettings: ReaderSettings; message: string} | null {
-  if (typeof window === 'undefined') return null;
+): {nextSettings: ReaderSettings; message: string; cleanedQuery: string} | null {
   try {
-    const params = new URLSearchParams(window.location.search);
-    const rawUrl = params.get('bindLocal')?.trim();
+    const params = new URLSearchParams(rawSearch);
+    const bindLocalVal = params.get('bindLocal')?.trim();
+    const legacyBindSlot = params.get('bindSlot')?.trim();
+    const rawUrl = bindLocalVal || (legacyBindSlot ? params.get('url')?.trim() : '');
     if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
 
-    const slotParam = params.get('slot')?.trim() === 'pc2' ? 'pc2' : 'pc1';
+    const rawSlot = (params.get('slot') ?? legacyBindSlot ?? 'pc1').trim().toLowerCase();
+    const slotParam: 'pc1' | 'pc2' =
+      rawSlot === 'pc2' || rawSlot === 'cloud' ? 'pc2' : 'pc1';
+    const customName = params.get('name')?.trim() || '';
     const cleanUrl = rawUrl.replace(/\/+$/, '');
+
     const nextSettings: ReaderSettings = {
       ...currentSettings,
       ttsMode: 'gptsovits',
@@ -592,17 +598,42 @@ export function consumeLocalEndpointBinding(
 
     params.delete('bindLocal');
     params.delete('slot');
-    const nextQuery = params.toString();
-    const cleanBrowserUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
-    window.history.replaceState({}, '', cleanBrowserUrl);
-    saveSettings(nextSettings);
+    params.delete('bindSlot');
+    params.delete('url');
+    params.delete('name');
 
-    const slotLabel = slotParam === 'pc2' ? '电脑 2（备用机）' : '电脑 1（主力机）';
+    const slotLabel = slotParam === 'pc2' ? '电脑 2（备用节点）' : '电脑 1（主力节点）';
+    const message = customName
+      ? `已将「${customName}」绑定到${slotLabel}，现在可直接畅听！`
+      : `已绑定你的 Tailscale「${slotLabel}」极速后端，现在可直接畅听！`;
+
     return {
       nextSettings,
-      message: `已绑定你的 Tailscale「${slotLabel}」极速后端，现在可直接畅听！`,
+      message,
+      cleanedQuery: params.toString(),
     };
   } catch {
     return null;
   }
 }
+
+export function consumeLocalEndpointBinding(
+  currentSettings: ReaderSettings,
+): {nextSettings: ReaderSettings; message: string} | null {
+  if (typeof window === 'undefined') return null;
+  const parsed = parseEndpointBindingParams(window.location.search, currentSettings);
+  if (!parsed) return null;
+
+  try {
+    const cleanBrowserUrl = `${window.location.pathname}${parsed.cleanedQuery ? `?${parsed.cleanedQuery}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanBrowserUrl);
+  } catch {
+    // ignore history errors
+  }
+  saveSettings(parsed.nextSettings);
+  return {
+    nextSettings: parsed.nextSettings,
+    message: parsed.message,
+  };
+}
+
