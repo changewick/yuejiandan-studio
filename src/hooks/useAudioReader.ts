@@ -6,6 +6,7 @@ import {
   getCachedAudio,
   putCachedAudioBackground,
 } from '../utils/audioCache';
+import {analyzeParagraphInContext} from '../utils/narrativeAnalyzer';
 import {
   recordCacheOutcome,
   recordFirstPlayLatency,
@@ -15,6 +16,7 @@ import {
 import {parseScreenplayParagraph} from '../utils/scriptParser';
 import {splitParagraphForFastStart} from '../utils/ttsChunker';
 import {
+  ContentBlockedError,
   isAbortError,
   MissingEngineConfigError,
   RateLimitError,
@@ -50,6 +52,7 @@ interface PrefetchTarget {
   text: string;
   cacheKey: string;
   priority: 1 | 2;
+  contextualStyle: string;
 }
 
 interface ActiveChunkState {
@@ -93,7 +96,12 @@ function computeSynthesisCacheKey(
   effectiveScriptMode: boolean,
   s: ReaderSettings,
   overrideGeminiVoice?: string,
+  contextualStyle = '',
 ): string {
+  const emotionKey = [s.geminiDirect.stylePrompt.trim(), contextualStyle.trim()]
+    .filter(Boolean)
+    .join('；');
+
   if (s.ttsMode === 'gptsovits') {
     const endpointHint = `${s.customLocalTts.activePc}:${s.customLocalTts.endpointUrl.trim()}|${s.customLocalTts.secondaryEndpointUrl.trim()}`;
     return buildAudioCacheKey({
@@ -102,7 +110,7 @@ function computeSynthesisCacheKey(
       model: s.geminiDirect.model,
       voiceId: `${s.geminiDirect.prebuiltVoice}|${s.customLocalTts.refAudioPath.trim()}`,
       language: s.customLocalTts.textLang || 'zh',
-      emotion: s.geminiDirect.stylePrompt.trim(),
+      emotion: emotionKey,
       speakerId: endpointHint,
       scriptMode: effectiveScriptMode,
       outputFormat: 'wav',
@@ -119,7 +127,7 @@ function computeSynthesisCacheKey(
     model: s.geminiDirect.model,
     voiceId: voice,
     language: 'zh-CN',
-    emotion: s.geminiDirect.stylePrompt.trim(),
+    emotion: emotionKey,
     scriptMode: effectiveScriptMode,
     outputFormat: 'wav',
     rate: 1.0,
@@ -136,6 +144,7 @@ function collectPrefetchTargets(
   lookaheadLimit: number,
   excludeKey?: string,
   extraHeadTexts?: string[],
+  anchorContextualStyle = '',
 ): PrefetchTarget[] {
   const targets: PrefetchTarget[] = [];
   const seenKeys = new Set<string>();
@@ -146,10 +155,21 @@ function collectPrefetchTargets(
       if (targets.length >= lookaheadLimit) break;
       const text = raw.trim();
       if (!text) continue;
-      const cacheKey = computeSynthesisCacheKey(text, effectiveScriptMode, settings);
+      const cacheKey = computeSynthesisCacheKey(
+        text,
+        effectiveScriptMode,
+        settings,
+        undefined,
+        anchorContextualStyle,
+      );
       if (seenKeys.has(cacheKey)) continue;
       seenKeys.add(cacheKey);
-      targets.push({text, cacheKey, priority: targets.length === 0 ? 1 : 2});
+      targets.push({
+        text,
+        cacheKey,
+        priority: targets.length === 0 ? 1 : 2,
+        contextualStyle: anchorContextualStyle,
+      });
     }
   }
 
@@ -161,10 +181,22 @@ function collectPrefetchTargets(
       const parsed = parseScreenplayParagraph(text);
       if (parsed.pauseOnlyMs > 0) continue;
     }
-    const cacheKey = computeSynthesisCacheKey(text, effectiveScriptMode, settings);
+    const ctxStyle = analyzeParagraphInContext(book.paragraphs, idx).contextualStyle;
+    const cacheKey = computeSynthesisCacheKey(
+      text,
+      effectiveScriptMode,
+      settings,
+      undefined,
+      ctxStyle,
+    );
     if (seenKeys.has(cacheKey)) continue;
     seenKeys.add(cacheKey);
-    targets.push({text, cacheKey, priority: targets.length === 0 ? 1 : 2});
+    targets.push({
+      text,
+      cacheKey,
+      priority: targets.length === 0 ? 1 : 2,
+      contextualStyle: ctxStyle,
+    });
   }
 
   return targets;
@@ -443,6 +475,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       effectiveScriptMode: boolean,
       role: RequestRole,
       overrideGeminiVoice?: string,
+      contextualStyle = '',
     ): Promise<{blob: Blob; fromCache: boolean}> => {
       const currentSettings = settingsRef.current;
       const cacheKey = computeSynthesisCacheKey(
@@ -450,6 +483,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         effectiveScriptMode,
         currentSettings,
         overrideGeminiVoice,
+        contextualStyle,
       );
 
       const memHit = memoryBlobCacheRef.current.get(cacheKey);
@@ -492,6 +526,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
                   voice: currentSettings.geminiDirect.prebuiltVoice,
                   model: currentSettings.geminiDirect.model,
                   stylePrompt: currentSettings.geminiDirect.stylePrompt,
+                  contextualStyle: contextualStyle || undefined,
                 },
                 priority: role === 'prefetch' ? 'prefetch' : 'playback',
                 signal: controller.signal,
@@ -501,6 +536,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
                 pitchOffset: currentSettings.pitchOffset,
                 scriptMode: effectiveScriptMode,
                 geminiDirect: currentSettings.geminiDirect,
+                contextualStyle: contextualStyle || undefined,
                 overrideVoiceId: overrideGeminiVoice,
                 signal: controller.signal,
               });
@@ -538,6 +574,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       effectiveScriptMode: boolean,
       extraHeadTexts?: string[],
       activePlayingKey?: string,
+      anchorContextualStyle = '',
     ) => {
       if (Date.now() < prefetchCooldownUntilRef.current) return;
 
@@ -566,7 +603,13 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       const excludeKey =
         activePlayingKey ??
         (currentText
-          ? computeSynthesisCacheKey(currentText, effectiveScriptMode, currentSettings)
+          ? computeSynthesisCacheKey(
+              currentText,
+              effectiveScriptMode,
+              currentSettings,
+              undefined,
+              anchorContextualStyle,
+            )
           : undefined);
 
       const targets = collectPrefetchTargets(
@@ -577,6 +620,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         lookaheadCount,
         excludeKey,
         extraHeadTexts,
+        anchorContextualStyle,
       );
 
       if (targets.length === 0) {
@@ -629,13 +673,23 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
 
           const t0 = performance.now();
           try {
-            await fetchParagraphAudioBlob(target.text, effectiveScriptMode, 'prefetch');
+            await fetchParagraphAudioBlob(
+              target.text,
+              effectiveScriptMode,
+              'prefetch',
+              undefined,
+              target.contextualStyle,
+            );
             recordPrefetchDone(slot, performance.now() - t0);
           } catch (err) {
             if (isAbortError(err) || prefetchEpochRef.current !== epoch) return;
             console.warn('[清韵音频] 预加载失败（不影响当前播放）:', err);
             if (err instanceof RateLimitError) {
               prefetchCooldownUntilRef.current = Date.now() + RATE_LIMIT_PREFETCH_COOLDOWN_MS;
+            }
+            if (err instanceof ContentBlockedError) {
+              // Do not abort prefetch worker silently for unrelated subsequent paragraphs
+              continue;
             }
             return;
           }
@@ -699,10 +753,17 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         chunkIndex,
       };
 
+      const contextualStyle = analyzeParagraphInContext(
+        targetBook.paragraphs,
+        paragraphIndex,
+      ).contextualStyle;
+
       const targetCacheKey = computeSynthesisCacheKey(
         chunkText,
         effectiveScriptMode,
         currentSettings,
+        undefined,
+        contextualStyle,
       );
       const remainingChunks = chunks.slice(chunkIndex + 1);
 
@@ -719,6 +780,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           getPrefetchLookaheadCount(currentSettings),
           targetCacheKey,
           remainingChunks,
+          contextualStyle,
         );
         const firstUncached = upcoming.find((t) => !memoryBlobCacheRef.current.has(t.cacheKey));
         cancelPrefetch(firstUncached?.cacheKey ?? null);
@@ -740,6 +802,8 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           chunkText,
           effectiveScriptMode,
           'playback',
+          undefined,
+          contextualStyle,
         );
 
         if (playbackSessionRef.current !== sessionId) return;
@@ -819,6 +883,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           effectiveScriptMode,
           remainingChunks,
           targetCacheKey,
+          contextualStyle,
         );
       } catch (err) {
         if (nextUrl && currentObjectUrlRef.current === nextUrl) {
@@ -1002,7 +1067,14 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       let chunksToPlay: string[] = [rawText];
 
       if (!isAutoAdvance) {
-        const fullCacheKey = computeSynthesisCacheKey(rawText, effectiveScriptMode, currentSettings);
+        const ctxStyle = analyzeParagraphInContext(targetBook.paragraphs, index).contextualStyle;
+        const fullCacheKey = computeSynthesisCacheKey(
+          rawText,
+          effectiveScriptMode,
+          currentSettings,
+          undefined,
+          ctxStyle,
+        );
         const fullInL1OrFlight =
           memoryBlobCacheRef.current.has(fullCacheKey) ||
           Boolean(
@@ -1017,6 +1089,8 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
               fastChunks[0],
               effectiveScriptMode,
               currentSettings,
+              undefined,
+              ctxStyle,
             );
             const firstChunkReadyOrInFlight =
               memoryBlobCacheRef.current.has(firstChunkKey) ||
@@ -1079,6 +1153,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     );
 
     let firstPlayableRaw: string | null = null;
+    let firstPlayableIdx = startIdx;
     const scanEnd = Math.min(book.paragraphs.length - 1, startIdx + 3);
     for (let i = startIdx; i <= scanEnd; i++) {
       const candidate = book.paragraphs[i]?.trim();
@@ -1088,15 +1163,32 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         if (parsed.pauseOnlyMs > 0) continue;
       }
       firstPlayableRaw = candidate;
+      firstPlayableIdx = i;
       break;
     }
 
     if (!firstPlayableRaw) return;
 
+    const warmupCtxStyle = analyzeParagraphInContext(
+      book.paragraphs,
+      firstPlayableIdx,
+    ).contextualStyle;
     const fastChunks = splitParagraphForFastStart(firstPlayableRaw);
     const warmupText = fastChunks[0];
-    const fullKey = computeSynthesisCacheKey(firstPlayableRaw, settings.scriptMode, settings);
-    const warmupKey = computeSynthesisCacheKey(warmupText, settings.scriptMode, settings);
+    const fullKey = computeSynthesisCacheKey(
+      firstPlayableRaw,
+      settings.scriptMode,
+      settings,
+      undefined,
+      warmupCtxStyle,
+    );
+    const warmupKey = computeSynthesisCacheKey(
+      warmupText,
+      settings.scriptMode,
+      settings,
+      undefined,
+      warmupCtxStyle,
+    );
     const bookWarmupId = `${book.id}|${warmupKey}`;
 
     if (warmedBookKeysRef.current.has(bookWarmupId)) return;
@@ -1145,7 +1237,13 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         warmedBookKeysRef.current.add(bookWarmupId);
 
         try {
-          await fetchParagraphAudioBlob(warmupText, settingsRef.current.scriptMode, 'prefetch');
+          await fetchParagraphAudioBlob(
+            warmupText,
+            settingsRef.current.scriptMode,
+            'prefetch',
+            undefined,
+            warmupCtxStyle,
+          );
         } catch (err) {
           if (err instanceof RateLimitError) {
             prefetchCooldownUntilRef.current = Date.now() + RATE_LIMIT_PREFETCH_COOLDOWN_MS;

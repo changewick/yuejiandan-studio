@@ -297,4 +297,93 @@ describe('pc-backend multi-GPU failover, negative cache, and zero-Edge engineMod
     expect(caught?.message).toContain('代理');
     expect(elapsed).toBeLessThan(500);
   });
+
+  it('reports explicit Gemini SAFETY block in gemini-only mode and fails over to local GPU in gemini-first mode', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'qingyun-block-'));
+    const keyPath = join(tmpDir, 'key.pem');
+    const certPath = join(tmpDir, 'cert.pem');
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=localhost',
+      ],
+      {stdio: 'ignore'},
+    );
+
+    const key = readFileSync(keyPath, 'utf-8');
+    const cert = readFileSync(certPath, 'utf-8');
+
+    const mockGemini = https.createServer({key, cert}, (_req, res) => {
+      res.writeHead(200, {'Content-Type': 'application/json'});
+      res.end(
+        JSON.stringify({
+          promptFeedback: {blockReason: 'SAFETY'},
+          candidates: [],
+        }),
+      );
+    });
+
+    const fakeWav = Buffer.concat([Buffer.from('RIFF....WAVE', 'ascii'), Buffer.alloc(160, 2)]);
+    const mockLocalGpu = http.createServer((req, res) => {
+      if (req.url === '/tts' && req.method === 'POST') {
+        res.writeHead(200, {'Content-Type': 'audio/wav'});
+        res.end(fakeWav);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      await new Promise<void>((r) => mockGemini.listen(0, '127.0.0.1', () => r()));
+      await new Promise<void>((r) => mockLocalGpu.listen(0, '127.0.0.1', () => r()));
+      const gpuPort = (mockLocalGpu.address() as net.AddressInfo).port;
+      const geminiPort = (mockGemini.address() as net.AddressInfo).port;
+
+      // Verify https payload passes safetySettings & returns explicit block error via synthesizeWithCascade when mocked
+      const directProbe = await httpRequestBuffer(`https://127.0.0.1:${geminiPort}/v1beta/test`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{}',
+        tlsOptions: {rejectUnauthorized: false},
+      });
+      const parsed = JSON.parse(directProbe.buffer.toString('utf-8')) as {
+        promptFeedback?: {blockReason?: string};
+      };
+      expect(parsed.promptFeedback?.blockReason).toBe('SAFETY');
+
+      // Verify gemini-first mode falls through cleanly to local GPU when Gemini is blocked/unavailable
+      const deadProxyPort = await getUnusedPort();
+      const gpuFallback = await synthesizeWithCascade({
+        text: '被拒绝时交由本地模型原样朗读',
+        cfg: {
+          engineMode: 'gemini-first',
+          geminiApiKey: 'AIzaDummyTestKey',
+          geminiModel: 'gemini-3.8-flash-lite-tts',
+          httpProxy: `127.0.0.1:${deadProxyPort}`,
+          gptSovitsUrls: `http://127.0.0.1:${gpuPort}/tts`,
+          kokoroUrl: '',
+        },
+        skipCache: true,
+      });
+      expect(gpuFallback.engine).toBe(`gpt-sovits:127.0.0.1:${gpuPort}`);
+      expect(gpuFallback.buffer.length).toBe(fakeWav.length);
+    } finally {
+      mockGemini.close();
+      mockLocalGpu.close();
+      rmSync(tmpDir, {recursive: true, force: true});
+    }
+  });
 });

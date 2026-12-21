@@ -6,6 +6,7 @@ import {
 } from '../data/voices';
 import {
   base64AudioToWavBlob,
+  ContentBlockedError,
   fetchGeminiVoiceLibrary,
   getOrderedPcEndpoints,
   isAbortError,
@@ -142,6 +143,50 @@ describe('synthesizeGeminiDirect fastest free model & 429 rotation', () => {
     const parts = (capturedBody!.contents as Array<{parts: Array<Record<string, unknown>>}>)[0]
       .parts;
     expect((parts[0].speech_metadata as {style: string}).style).toBe(DEFAULT_GEMINI_STYLE_PROMPT);
+    expect(
+      (capturedBody!.safetySettings as Array<{threshold: string}>).every(
+        (s) => s.threshold === 'BLOCK_NONE',
+      ),
+    ).toBe(true);
+  });
+
+  it('throws explicit ContentBlockedError without rewriting text when Gemini rejects via promptFeedback or SAFETY finishReason', async () => {
+    let callCount = 0;
+    globalThis.fetch = (async () => {
+      callCount += 1;
+      return new Response(
+        JSON.stringify({
+          promptFeedback: {blockReason: 'SAFETY'},
+          candidates: [],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    let caught: unknown = null;
+    try {
+      await synthesizeGeminiDirect({
+        text: '测试历史政治评论原文不会被静默跳过。',
+        pitchOffset: 0,
+        scriptMode: false,
+        geminiDirect: {
+          apiKey: 'AIzaTestKey123',
+          model: 'gemini-3.8-flash-lite-tts',
+          prebuiltVoice: 'Leda',
+          voiceDisplayName: 'Leda',
+          stylePrompt: DEFAULT_GEMINI_STYLE_PROMPT,
+          favoriteVoices: [],
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught instanceof ContentBlockedError).toBe(true);
+    expect((caught as ContentBlockedError).blockReason).toBe('SAFETY');
+    expect((caught as Error).message).toContain('未删改任何原文');
+    // Should not silently retry other Gemini models when content policy rejected the text
+    expect(callCount).toBe(1);
   });
 
   it('rotates automatically from 3.8-flash-lite-tts to 2.5-flash-preview-tts on 429 burst limit', async () => {

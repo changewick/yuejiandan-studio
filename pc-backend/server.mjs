@@ -964,6 +964,12 @@ export async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryM
 
     const body = JSON.stringify({
       contents: [{role: 'user', parts: [partPayload]}],
+      safetySettings: [
+        {category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE'},
+        {category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE'},
+        {category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE'},
+        {category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE'},
+      ],
       generationConfig: {
         responseModalities: ['AUDIO'],
         speechConfig: {
@@ -1008,6 +1014,17 @@ export async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryM
     const parts = data?.candidates?.[0]?.content?.parts || [];
     const audioPart = parts.find((p) => p?.inlineData?.data);
     if (!audioPart?.inlineData?.data) {
+      const blockReason =
+        data?.promptFeedback?.blockReason || data?.candidates?.[0]?.finishReason || '';
+      if (blockReason && blockReason !== 'STOP') {
+        console.warn(`[Gemini] 第三方服务拒绝合成该段 (原因: ${blockReason})，原文未做删改`);
+        return {
+          ok: false,
+          rateLimited: false,
+          contentBlocked: true,
+          error: new Error(`第三方服务 (Gemini) 内容审核拦截 (${blockReason})`),
+        };
+      }
       return {ok: false, rateLimited: false, error: new Error('Gemini 未返回音频数据')};
     }
 
@@ -1059,6 +1076,10 @@ export async function synthesizeGeminiOnPc({text, voice, style, apiKey, primaryM
       if (attempt.error?.fatal) {
         lastGeminiErrorMessage = String(attempt.error.message).slice(0, 140);
         throw attempt.error;
+      }
+      if (attempt.contentBlocked) {
+        allRateLimited = false;
+        break;
       }
       if (!attempt.rateLimited) {
         allRateLimited = false;

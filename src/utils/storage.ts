@@ -146,8 +146,55 @@ function ensureBuiltInBooks(list: BookDocument[]): BookDocument[] {
       }));
 }
 
+let progressCache: Record<string, number> | null = null;
+let pendingProgressTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getProgressMap(): Record<string, number> {
+  if (!progressCache) {
+    progressCache = loadLegacyProgressMap();
+  }
+  return progressCache;
+}
+
+function flushProgressMap(): void {
+  if (pendingProgressTimer !== null) {
+    clearTimeout(pendingProgressTimer);
+    pendingProgressTimer = null;
+  }
+  if (!progressCache) return;
+  try {
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify(progressCache));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function saveBookProgressImmediate(bookId: string, paragraphIndex: number): void {
+  const map = getProgressMap();
+  map[bookId] = paragraphIndex;
+  flushProgressMap();
+}
+
+export function saveBookProgressThrottled(
+  bookId: string,
+  paragraphIndex: number,
+  throttleMs = 4000,
+): void {
+  const map = getProgressMap();
+  map[bookId] = paragraphIndex;
+  if (pendingProgressTimer !== null) return;
+  pendingProgressTimer = setTimeout(() => {
+    pendingProgressTimer = null;
+    try {
+      localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+    } catch {
+      // ignore quota errors
+    }
+  }, throttleMs);
+}
+
 export function loadBooks(): BookDocument[] {
-  const legacyProgress = loadLegacyProgressMap();
+  const legacyProgress = getProgressMap();
   try {
     const metaRaw = localStorage.getItem(BOOKS_META_KEY);
     if (metaRaw) {
@@ -157,9 +204,11 @@ export function loadBooks(): BookDocument[] {
           const builtIn = BUILTIN_MAP.get(meta.id);
           const progressOverride = legacyProgress[meta.id];
           const savedIdx =
-            typeof meta.lastParagraphIndex === 'number'
-              ? meta.lastParagraphIndex
-              : (progressOverride ?? 0);
+            typeof progressOverride === 'number'
+              ? progressOverride
+              : typeof meta.lastParagraphIndex === 'number'
+                ? meta.lastParagraphIndex
+                : 0;
 
           if (builtIn) {
             return {
@@ -255,11 +304,26 @@ export async function flushPendingLegacyMigration(): Promise<void> {
   }
 }
 
-export function saveBooksMeta(books: BookDocument[]): void {
+export function saveBooksMeta(
+  books: BookDocument[],
+  liveProgress?: Record<string, number>,
+): void {
   const startedAt = performance.now();
   try {
-    const metas = books.map(toMeta);
+    const progressMap = getProgressMap();
+    const metas = books.map((book) => {
+      const mergedIdx =
+        liveProgress && typeof liveProgress[book.id] === 'number'
+          ? liveProgress[book.id]
+          : book.lastParagraphIndex;
+      progressMap[book.id] = mergedIdx;
+      return {
+        ...toMeta(book),
+        lastParagraphIndex: mergedIdx,
+      };
+    });
     localStorage.setItem(BOOKS_META_KEY, JSON.stringify(metas));
+    flushProgressMap();
     recordBookSave(performance.now() - startedAt);
   } catch {
     // ignore quota errors

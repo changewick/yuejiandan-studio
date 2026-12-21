@@ -45,4 +45,44 @@ describe('splitIntoParagraphs for long texts', () => {
     expect(paragraphs[0]).toBe(unit);
     expect(paragraphs[799]).toBe(unit);
   });
+
+  it('incrementally parses 30,000+ char zero-newline mixed Chinese/English text with progress and cancellation', async () => {
+    const unit = '在1998年的雨夜里，林晚说：“This history is worth reading carefully.”陈默点了点头，窗外依然静寂。';
+    const singleLine = Array.from({length: 600}, () => unit).join('');
+    expect(singleLine.includes('\n')).toBe(false);
+    expect(singleLine.length).toBeGreaterThan(30_000);
+
+    const progressValues: number[] = [];
+    const paragraphs = await splitIntoParagraphsAsync(singleLine, {
+      onProgress: (p) => progressValues.push(p),
+    });
+
+    expect(paragraphs.length).toBeGreaterThan(120);
+    expect(progressValues.at(-1)).toBe(100);
+    for (const p of paragraphs) {
+      expect(p.length).toBeLessThanOrEqual(220);
+      expect(p.startsWith('”')).toBe(false);
+      expect(p.startsWith('」')).toBe(false);
+    }
+    expect(paragraphs.join('')).toBe(singleLine);
+
+    const controller = new AbortController();
+    controller.abort();
+    let caught: unknown = null;
+    try {
+      await splitIntoParagraphsAsync(singleLine, {signal: controller.signal});
+    } catch (err) {
+      caught = err;
+    }
+    expect((caught as {name?: string})?.name).toBe('AbortError');
+  });
+
+  it('Target C: preserves underscores, asterisks, and backticks verbatim without deleting user text', () => {
+    const raw = '# 历史档案摘录\n在____年的报道中，保留了****星号标记以及 `raw_note` 注释内容。';
+    const paragraphs = splitIntoParagraphs(raw);
+    expect(paragraphs).toEqual([
+      '历史档案摘录',
+      '在____年的报道中，保留了****星号标记以及 `raw_note` 注释内容。',
+    ]);
+  });
 });

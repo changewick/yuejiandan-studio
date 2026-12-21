@@ -48,6 +48,8 @@ import {
   persistBookContent,
   removeBookContent,
   saveActiveBookId,
+  saveBookProgressImmediate,
+  saveBookProgressThrottled,
   saveBooksMeta,
   saveSettings,
 } from './utils/storage';
@@ -177,6 +179,9 @@ export default function App() {
 
   const booksRef = useRef(books);
   booksRef.current = books;
+  const activeBookIdRef = useRef(activeBookId);
+  activeBookIdRef.current = activeBookId;
+  const liveProgressRef = useRef<Record<string, number>>({});
 
   // Debounced lightweight metadata persistence + immediate flush on page hide/exit
   useEffect(() => {
@@ -185,7 +190,7 @@ export default function App() {
     }
     saveMetaTimerRef.current = window.setTimeout(() => {
       saveMetaTimerRef.current = null;
-      saveBooksMeta(booksRef.current);
+      saveBooksMeta(booksRef.current, liveProgressRef.current);
     }, 350);
 
     return () => {
@@ -202,7 +207,7 @@ export default function App() {
         window.clearTimeout(saveMetaTimerRef.current);
         saveMetaTimerRef.current = null;
       }
-      saveBooksMeta(booksRef.current);
+      saveBooksMeta(booksRef.current, liveProgressRef.current);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') flushMeta();
@@ -213,6 +218,29 @@ export default function App() {
       window.removeEventListener('pagehide', flushMeta);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
+  }, []);
+
+  const syncLiveProgressToBooksState = useCallback(() => {
+    const snapshot = liveProgressRef.current;
+    const bookIds = Object.keys(snapshot);
+    if (bookIds.length === 0) return;
+
+    for (const id of bookIds) {
+      saveBookProgressImmediate(id, snapshot[id]);
+    }
+
+    setBooks((prev) => {
+      let changed = false;
+      const next = prev.map((b) => {
+        const liveIdx = snapshot[b.id];
+        if (typeof liveIdx === 'number' && b.lastParagraphIndex !== liveIdx) {
+          changed = true;
+          return {...b, lastParagraphIndex: liveIdx};
+        }
+        return b;
+      });
+      return changed ? next : prev;
+    });
   }, []);
 
   const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
@@ -243,24 +271,28 @@ export default function App() {
     };
   }, []);
 
-  const handleParagraphProgressChange = useCallback(
-    (nextIndex: number) => {
-      setBooks((prev) =>
-        prev.map((b) =>
-          b.id === activeBookId && b.lastParagraphIndex !== nextIndex
-            ? {...b, lastParagraphIndex: nextIndex}
-            : b,
-        ),
-      );
-    },
-    [activeBookId],
-  );
+  // High-frequency progress updates stay in memory + throttled storage write without mutating `books` array
+  const handleParagraphProgressChange = useCallback((nextIndex: number) => {
+    const bookId = activeBookIdRef.current;
+    liveProgressRef.current[bookId] = nextIndex;
+    saveBookProgressThrottled(bookId, nextIndex);
+  }, []);
 
   const audio = useAudioReader({
     book: activeBook,
     settings,
     onParagraphChange: handleParagraphProgressChange,
   });
+
+  const audioLatestRef = useRef(audio);
+  audioLatestRef.current = audio;
+
+  // Flush throttled progress and sync books state on low-frequency lifecycle milestones
+  useEffect(() => {
+    if (audio.status === 'paused' || audio.status === 'completed' || audio.status === 'error') {
+      syncLiveProgressToBooksState();
+    }
+  }, [audio.status, syncLiveProgressToBooksState]);
 
   const totalParagraphs = activeBook.paragraphs.length;
 
@@ -269,9 +301,8 @@ export default function App() {
   );
 
   useEffect(() => {
-    setWindowRange(
-      computeCenteredWindow(activeBook.lastParagraphIndex ?? 0, activeBook.paragraphs.length),
-    );
+    const resumeIdx = liveProgressRef.current[activeBook.id] ?? activeBook.lastParagraphIndex ?? 0;
+    setWindowRange(computeCenteredWindow(resumeIdx, activeBook.paragraphs.length));
   }, [activeBook.id, activeBook.contentLoaded, activeBook.paragraphs.length]);
 
   const captureViewportAnchor = useCallback(() => {
@@ -367,91 +398,88 @@ export default function App() {
 
   const bookmarkSet = useMemo(() => new Set(activeBook.bookmarks), [activeBook.bookmarks]);
 
-  const handleParagraphSelect = useCallback(
-    (index: number) => {
-      if (audio.activeParagraph === index) {
-        audio.togglePlayPause();
-      } else if (
-        audio.status === 'playing' ||
-        audio.status === 'loading' ||
-        audio.status === 'buffering'
-      ) {
-        audio.unlockAudioForIOS();
-        void audio.playParagraph(index);
-      } else {
-        audio.selectParagraphWithoutPlay(index);
-      }
-    },
-    [audio],
-  );
-
-  const handleInlinePlayToggle = useCallback(
-    (index: number) => {
-      if (
-        audio.activeParagraph === index &&
-        (audio.status === 'playing' ||
-          audio.status === 'loading' ||
-          audio.status === 'buffering')
-      ) {
-        audio.togglePlayPause();
-      } else {
-        audio.unlockAudioForIOS();
-        void audio.playParagraph(index);
-      }
-    },
-    [audio],
-  );
-
-  const handleToggleBookmark = useCallback(
-    (index: number) => {
-      setBooks((prev) =>
-        prev.map((b) => {
-          if (b.id !== activeBook.id) return b;
-          const exists = b.bookmarks.includes(index);
-          const nextBookmarks = exists
-            ? b.bookmarks.filter((i) => i !== index)
-            : [...b.bookmarks, index].sort((x, y) => x - y);
-          const nextSnippets = {...(b.bookmarkSnippets ?? {})};
-          if (exists) {
-            delete nextSnippets[index];
-          } else if (b.paragraphs[index]) {
-            nextSnippets[index] = b.paragraphs[index].slice(0, 48);
-          }
-          return {
-            ...b,
-            bookmarks: nextBookmarks,
-            bookmarkSnippets: nextSnippets,
-          };
-        }),
-      );
-    },
-    [activeBook.id],
-  );
-
-  const handleSelectBook = useCallback((bookId: string) => {
-    setActiveBookId(bookId);
-    saveActiveBookId(bookId);
-    setShelfOpen(false);
-    window.scrollTo({top: 0});
+  const handleParagraphSelect = useCallback((index: number) => {
+    const a = audioLatestRef.current;
+    if (a.activeParagraph === index) {
+      a.togglePlayPause();
+    } else if (a.status === 'playing' || a.status === 'loading' || a.status === 'buffering') {
+      a.unlockAudioForIOS();
+      void a.playParagraph(index);
+    } else {
+      a.selectParagraphWithoutPlay(index);
+    }
   }, []);
+
+  const handleInlinePlayToggle = useCallback((index: number) => {
+    const a = audioLatestRef.current;
+    if (
+      a.activeParagraph === index &&
+      (a.status === 'playing' || a.status === 'loading' || a.status === 'buffering')
+    ) {
+      a.togglePlayPause();
+    } else {
+      a.unlockAudioForIOS();
+      void a.playParagraph(index);
+    }
+  }, []);
+
+  const handleExportAudio = useCallback(() => {
+    void audioLatestRef.current.exportCurrentAudio();
+  }, []);
+
+  const handleToggleBookmark = useCallback((index: number) => {
+    const currentId = activeBookIdRef.current;
+    setBooks((prev) =>
+      prev.map((b) => {
+        if (b.id !== currentId) return b;
+        const exists = b.bookmarks.includes(index);
+        const nextBookmarks = exists
+          ? b.bookmarks.filter((i) => i !== index)
+          : [...b.bookmarks, index].sort((x, y) => x - y);
+        const nextSnippets = {...(b.bookmarkSnippets ?? {})};
+        if (exists) {
+          delete nextSnippets[index];
+        } else if (b.paragraphs[index]) {
+          nextSnippets[index] = b.paragraphs[index].slice(0, 48);
+        }
+        return {
+          ...b,
+          bookmarks: nextBookmarks,
+          bookmarkSnippets: nextSnippets,
+        };
+      }),
+    );
+  }, []);
+
+  const handleSelectBook = useCallback(
+    (bookId: string) => {
+      syncLiveProgressToBooksState();
+      setActiveBookId(bookId);
+      saveActiveBookId(bookId);
+      setShelfOpen(false);
+      window.scrollTo({top: 0});
+    },
+    [syncLiveProgressToBooksState],
+  );
 
   const handleJumpToBookmark = useCallback(
     (paragraphIndex: number) => {
       setShelfOpen(false);
       setWindowRange(computeCenteredWindow(paragraphIndex, totalParagraphs));
-      audio.selectParagraphWithoutPlay(paragraphIndex);
+      audioLatestRef.current.selectParagraphWithoutPlay(paragraphIndex);
       window.setTimeout(() => {
         paragraphRefs.current
           .get(paragraphIndex)
           ?.scrollIntoView({behavior: 'smooth', block: 'center'});
       }, 80);
     },
-    [audio, totalParagraphs],
+    [totalParagraphs],
   );
 
   const handleDeleteBook = useCallback(
     (bookId: string) => {
       removeBookContent(bookId);
+      delete liveProgressRef.current[bookId];
       setBooks((prev) => {
         const remaining = prev.filter((b) => b.id !== bookId);
         if (activeBookId === bookId && remaining[0]) {
@@ -469,6 +497,7 @@ export default function App() {
       newBook: BookDocument,
       options?: {autoPlay?: boolean; enableScriptMode?: boolean},
     ) => {
+      syncLiveProgressToBooksState();
       const hydratedBook: BookDocument = {
         ...newBook,
         paragraphCount: newBook.paragraphs.length,
@@ -489,10 +518,10 @@ export default function App() {
 
       if (options?.autoPlay) {
         const effectiveScript = options.enableScriptMode ? true : settings.scriptMode;
-        void audio.playParagraph(0, hydratedBook, effectiveScript);
+        void audioLatestRef.current.playParagraph(0, hydratedBook, effectiveScript);
       }
     },
-    [audio, settings.scriptMode, updateSettings],
+    [settings.scriptMode, syncLiveProgressToBooksState, updateSettings],
   );
 
   const openEngineSettings = useCallback(() => {
@@ -550,7 +579,10 @@ export default function App() {
           <div className="mx-auto flex h-14 max-w-2xl items-center justify-between gap-2 px-3.5 sm:px-5">
             <button
               type="button"
-              onClick={() => setShelfOpen(true)}
+              onClick={() => {
+                syncLiveProgressToBooksState();
+                setShelfOpen(true);
+              }}
               className="flex min-h-[42px] min-w-0 items-center gap-2 rounded-xl px-2.5 py-1.5 text-left active:opacity-80"
               style={{backgroundColor: 'var(--bg-surface)'}}
             >
@@ -871,7 +903,7 @@ export default function App() {
                   onSelect={handleParagraphSelect}
                   onInlinePlayToggle={handleInlinePlayToggle}
                   onToggleBookmark={handleToggleBookmark}
-                  onExportAudio={audio.exportCurrentAudio}
+                  onExportAudio={handleExportAudio}
                   onRegisterRef={registerParagraphRef}
                 />
               );
