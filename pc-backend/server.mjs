@@ -1316,11 +1316,15 @@ function computeEffectiveCacheHash({text, cfg, reqOverrides = {}}) {
   const model = reqOverrides.geminiModel || cfg.geminiModel || 'gemini-3.8-flash-lite-tts';
   const style = reqOverrides.stylePrompt || cfg.geminiStylePrompt || DEFAULT_GEMINI_STYLE;
   const engineMode = normalizeEngineMode(reqOverrides.engineMode || cfg.engineMode);
+  const refAudio = String(reqOverrides.ref_audio_path || cfg.gptSovitsRefAudioPath || '').trim();
+  const promptText = String(reqOverrides.prompt_text || cfg.gptSovitsPromptText || '').trim();
+  const promptLang = String(reqOverrides.prompt_lang || cfg.gptSovitsPromptLang || 'zh').trim();
+  const textLang = String(reqOverrides.text_lang || cfg.gptSovitsTextLang || 'zh').trim();
   return computeCacheHash({
     text: clipped,
-    voice,
+    voice: `${voice}|${refAudio}|${promptLang}|${textLang}`,
     model,
-    style,
+    style: `${style}|${promptText}`,
     modeHint: `v3:${engineMode}`,
   });
 }

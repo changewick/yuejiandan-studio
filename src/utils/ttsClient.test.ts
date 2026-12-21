@@ -12,6 +12,7 @@ import {
   isAbortError,
   isChineseMandarinVoice,
   isPcCoolingDown,
+  normalizeGptSovitsText,
   probeLocalBackendHealth,
   RateLimitError,
   resetGeminiModelResolutionCache,
@@ -436,4 +437,34 @@ describe('synthesizeGptSovits local model interface', () => {
     expect(health.message).toContain('硬盘已缓存 12 段');
     expect(health.message).toContain('无法连接本机代理 http://127.0.0.1:7890');
   });
+
+  it('normalizes screenplay stage directions only when scriptMode is enabled and detects binary MP3 headers on octet-stream responses', async () => {
+    expect(normalizeGptSovitsText('（轻笑）你好呀', true)).toBe('你好呀');
+    expect(normalizeGptSovitsText('（轻笑）你好呀', false)).toBe('（轻笑）你好呀');
+
+    globalThis.fetch = (async () => {
+      // ID3v2 MP3 magic bytes returned with generic application/octet-stream MIME
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00]), {
+        status: 200,
+        headers: {'Content-Type': 'application/octet-stream'},
+      });
+    }) as typeof fetch;
+
+    const blob = await synthesizeGptSovits({
+      text: '测试二进制魔数识别 MP3 而非盲目套用 WAV。',
+      scriptMode: false,
+      config: {
+        endpointUrl: 'https://my-4060.ts.net/tts',
+        secondaryEndpointUrl: '',
+        activePc: 'auto',
+        refAudioPath: '',
+        promptText: '',
+        promptLang: 'zh',
+        textLang: 'zh',
+      },
+    });
+
+    expect(blob.type).toBe('audio/mpeg');
+  });
 });
+

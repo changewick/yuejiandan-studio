@@ -1,5 +1,12 @@
 import {describe, expect, it} from 'bun:test';
-import {buildAudioCacheKey, CACHE_SCHEMA_VERSION} from './audioCache';
+import {
+  buildAudioCacheKey,
+  CACHE_SCHEMA_VERSION,
+  clearAudioCache,
+  getCachedAudio,
+  isCurrentSchemaKey,
+  onAudioCacheCleared,
+} from './audioCache';
 import {
   buildValidatedAudioBlob,
   inspectAudioMagicBytes,
@@ -88,7 +95,7 @@ describe('audioFormat magic byte detection & WAV encapsulation', () => {
   });
 });
 
-describe('audioCache v2 key isolation', () => {
+describe('audioCache v2 key isolation, schema invalidation & clear notification', () => {
   it('separates keys by version, scriptMode, provider, model, language, and emotion', () => {
     const base = {
       engine: 'gemini:gemini-3.8-flash-lite-tts',
@@ -106,11 +113,28 @@ describe('audioCache v2 key isolation', () => {
 
     const k1 = buildAudioCacheKey(base);
     expect(k1.startsWith(`${CACHE_SCHEMA_VERSION}|`)).toBe(true);
+    expect(isCurrentSchemaKey(k1)).toBe(true);
+    expect(isCurrentSchemaKey('v1|legacy-key')).toBe(false);
     expect(buildAudioCacheKey({...base, scriptMode: false})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, provider: 'pc-backend'})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, model: 'gemini-2.5-flash-preview-tts'})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, language: 'yue'})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, emotion: '低沉冷静'})).not.toBe(k1);
     expect(buildAudioCacheKey({...base, voiceId: 'Zephyr'})).not.toBe(k1);
+  });
+
+  it('invalidates non-v2 cache keys immediately and notifies L1 listeners on clearAudioCache()', async () => {
+    const staleHit = await getCachedAudio('v1|gemini|Leda|1.00|0|deadbeef');
+    expect(staleHit).toBeNull();
+
+    let notifiedCount = 0;
+    const unsubscribe = onAudioCacheCleared(() => {
+      notifiedCount += 1;
+    });
+    await clearAudioCache();
+    expect(notifiedCount).toBe(1);
+    unsubscribe();
+    await clearAudioCache();
+    expect(notifiedCount).toBe(1);
   });
 });
