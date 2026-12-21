@@ -1,11 +1,15 @@
 import {recordIdbWrite} from './perfMonitor';
 
+export const CACHE_SCHEMA_VERSION = 'v2';
+
 const DB_NAME = 'qingyun-audio-cache';
 const STORE_NAME = 'clips';
 const META_STORE = 'clip_meta';
 const DB_VERSION = 2;
 const MAX_CACHE_ENTRIES = 160;
 const MAX_CACHE_BYTES = 45 * 1024 * 1024; // 45 MB cap for iPhone Safari safety
+const MAX_SINGLE_ENTRY_BYTES = 8 * 1024 * 1024; // 8 MB single-clip cap
+const LRU_TOUCH_MIN_INTERVAL_MS = 30_000;
 
 interface CachedAudioEntry {
   key: string;
@@ -21,6 +25,7 @@ interface CachedAudioMeta {
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 const inFlightWrites = new Map<string, Promise<void>>();
+const lastTouchAt = new Map<string, number>();
 let evictionScheduled = false;
 
 function openDb(): Promise<IDBDatabase> {
@@ -64,22 +69,61 @@ function simpleHash(str: string): string {
   return `${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
 }
 
-export function buildAudioCacheKey(params: {
+export interface AudioCacheKeyParams {
   engine: string;
   voiceId: string;
   rate: number;
   pitch: number;
   text: string;
-}): string {
+  version?: string;
+  provider?: string;
+  model?: string;
+  language?: string;
+  emotion?: string;
+  speakerId?: string;
+  scriptMode?: boolean;
+  outputFormat?: string;
+}
+
+export function buildAudioCacheKey(params: AudioCacheKeyParams): string {
   const normalizedRate = params.rate.toFixed(2);
   const normalizedPitch = Math.round(params.pitch);
-  return `${params.engine}|${params.voiceId}|${normalizedRate}|${normalizedPitch}|${simpleHash(params.text)}`;
+  const version = params.version ?? CACHE_SCHEMA_VERSION;
+  const extras = [
+    params.provider ?? '',
+    params.model ?? '',
+    params.language ?? '',
+    params.emotion ?? '',
+    params.speakerId ?? '',
+    params.scriptMode === undefined ? '' : params.scriptMode ? 's1' : 's0',
+    params.outputFormat ?? '',
+  ];
+  const hasExtras = extras.some(Boolean);
+  const suffix = hasExtras ? `|${extras.join(':')}` : '';
+  return `${version}|${params.engine}|${params.voiceId}|${normalizedRate}|${normalizedPitch}${suffix}|${simpleHash(params.text)}`;
+}
+
+function touchCacheEntryLru(db: IDBDatabase, key: string, size: number): void {
+  const now = Date.now();
+  const prev = lastTouchAt.get(key) ?? 0;
+  if (now - prev < LRU_TOUCH_MIN_INTERVAL_MS) return;
+  lastTouchAt.set(key, now);
+  if (lastTouchAt.size > MAX_CACHE_ENTRIES * 2) {
+    lastTouchAt.clear();
+    lastTouchAt.set(key, now);
+  }
+  try {
+    const tx = db.transaction([META_STORE], 'readwrite');
+    tx.objectStore(META_STORE).put({key, size, updatedAt: now} satisfies CachedAudioMeta);
+  } catch {
+    // Non-fatal LRU touch error
+  }
 }
 
 export async function getCachedAudio(key: string): Promise<Blob | null> {
   try {
     const db = await openDb();
-    return await new Promise((resolve, reject) => {
+    const blob = await new Promise<Blob | null>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(key);
       req.onsuccess = () => {
@@ -88,6 +132,10 @@ export async function getCachedAudio(key: string): Promise<Blob | null> {
       };
       req.onerror = () => reject(req.error);
     });
+    if (blob) {
+      touchCacheEntryLru(db, key, blob.size);
+    }
+    return blob;
   } catch {
     return null;
   }
@@ -123,6 +171,7 @@ function scheduleEviction(db: IDBDatabase): void {
         }
         clipStore.delete(item.key);
         metaStore.delete(item.key);
+        lastTouchAt.delete(item.key);
         remainingCount -= 1;
         remainingBytes -= item.size ?? 0;
       }
@@ -143,6 +192,14 @@ function scheduleEviction(db: IDBDatabase): void {
 }
 
 export async function putCachedAudio(key: string, blob: Blob): Promise<void> {
+  if (blob.size === 0) return;
+  if (blob.size > MAX_SINGLE_ENTRY_BYTES) {
+    console.warn(
+      `[清韵缓存] 单条音频超出上限 (${(blob.size / 1024 / 1024).toFixed(1)} MB > 8 MB)，跳过持久化缓存。`,
+    );
+    return;
+  }
+
   const existing = inFlightWrites.get(key);
   if (existing) return existing;
 
@@ -159,6 +216,7 @@ export async function putCachedAudio(key: string, blob: Blob): Promise<void> {
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
       });
+      lastTouchAt.set(key, now);
       recordIdbWrite(performance.now() - startedAt);
       scheduleEviction(db);
     } catch {

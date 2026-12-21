@@ -23,7 +23,14 @@ import {
   triggerPcBackgroundPrefetch,
 } from '../utils/ttsClient';
 
-export type PlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused';
+export type PlaybackStatus =
+  | 'idle'
+  | 'loading'
+  | 'playing'
+  | 'paused'
+  | 'buffering'
+  | 'error'
+  | 'completed';
 
 interface UseAudioReaderOptions {
   book: BookDocument;
@@ -42,6 +49,7 @@ interface InFlightAudioRequest {
 interface PrefetchTarget {
   text: string;
   cacheKey: string;
+  priority: 1 | 2;
 }
 
 interface ActiveChunkState {
@@ -58,7 +66,7 @@ const MEMORY_CACHE_LIMIT = 36;
 const MEMORY_CACHE_MAX_BYTES = 20 * 1024 * 1024;
 const PREFETCH_SCAN_LIMIT = 8;
 const RATE_LIMIT_PREFETCH_COOLDOWN_MS = 25_000;
-const GEMINI_PREFETCH_PACE_MS = 850;
+const GEMINI_PREFETCH_PACE_MS = 650;
 const WARMUP_DEBOUNCE_MS = 450;
 const MAX_AUTO_429_RETRIES = 4;
 
@@ -72,8 +80,12 @@ export function isEngineConfigured(s: ReaderSettings): boolean {
   return s.geminiDirect.apiKey.trim().length > 0;
 }
 
-function getPrefetchLookaheadCount(s: ReaderSettings): number {
-  return s.ttsMode === 'gptsovits' ? 3 : 1;
+function getPrefetchLookaheadCount(_s: ReaderSettings): number {
+  return 2;
+}
+
+function getPrefetchConcurrency(s: ReaderSettings): number {
+  return s.ttsMode === 'gptsovits' ? 2 : 1;
 }
 
 function computeSynthesisCacheKey(
@@ -83,9 +95,17 @@ function computeSynthesisCacheKey(
   overrideGeminiVoice?: string,
 ): string {
   if (s.ttsMode === 'gptsovits') {
+    const endpointHint = `${s.customLocalTts.activePc}:${s.customLocalTts.endpointUrl.trim()}|${s.customLocalTts.secondaryEndpointUrl.trim()}`;
     return buildAudioCacheKey({
       engine: `pc-backend:${s.geminiDirect.model}`,
-      voiceId: `${s.geminiDirect.prebuiltVoice}|${s.customLocalTts.refAudioPath.trim()}|${s.customLocalTts.textLang}|script:${effectiveScriptMode ? '1' : '0'}`,
+      provider: 'pc-backend',
+      model: s.geminiDirect.model,
+      voiceId: `${s.geminiDirect.prebuiltVoice}|${s.customLocalTts.refAudioPath.trim()}`,
+      language: s.customLocalTts.textLang || 'zh',
+      emotion: s.geminiDirect.stylePrompt.trim(),
+      speakerId: endpointHint,
+      scriptMode: effectiveScriptMode,
+      outputFormat: 'wav',
       rate: 1.0,
       pitch: 0,
       text: rawText,
@@ -94,8 +114,14 @@ function computeSynthesisCacheKey(
 
   const voice = (overrideGeminiVoice || s.geminiDirect.prebuiltVoice || 'Leda').trim();
   return buildAudioCacheKey({
-    engine: `gemini:${s.geminiDirect.model}:${s.geminiDirect.stylePrompt.trim()}`,
-    voiceId: `${voice}|script:${effectiveScriptMode ? '1' : '0'}`,
+    engine: `gemini:${s.geminiDirect.model}`,
+    provider: 'gemini',
+    model: s.geminiDirect.model,
+    voiceId: voice,
+    language: 'zh-CN',
+    emotion: s.geminiDirect.stylePrompt.trim(),
+    scriptMode: effectiveScriptMode,
+    outputFormat: 'wav',
     rate: 1.0,
     pitch: s.pitchOffset,
     text: rawText,
@@ -123,7 +149,7 @@ function collectPrefetchTargets(
       const cacheKey = computeSynthesisCacheKey(text, effectiveScriptMode, settings);
       if (seenKeys.has(cacheKey)) continue;
       seenKeys.add(cacheKey);
-      targets.push({text, cacheKey});
+      targets.push({text, cacheKey, priority: targets.length === 0 ? 1 : 2});
     }
   }
 
@@ -138,7 +164,7 @@ function collectPrefetchTargets(
     const cacheKey = computeSynthesisCacheKey(text, effectiveScriptMode, settings);
     if (seenKeys.has(cacheKey)) continue;
     seenKeys.add(cacheKey);
-    targets.push({text, cacheKey});
+    targets.push({text, cacheKey, priority: targets.length === 0 ? 1 : 2});
   }
 
   return targets;
@@ -561,25 +587,28 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       const firstUncachedTarget = targets.find((t) => !memoryBlobCacheRef.current.has(t.cacheKey));
       cancelPrefetch(firstUncachedTarget?.cacheKey ?? null);
       const epoch = prefetchEpochRef.current;
+      const concurrency = getPrefetchConcurrency(currentSettings);
+      let cursor = 0;
 
-      void (async () => {
+      const isStale = () =>
+        prefetchEpochRef.current !== epoch ||
+        playbackSessionRef.current !== sessionId ||
+        bookRef.current.id !== currentBook.id ||
+        statusRef.current === 'paused' ||
+        Date.now() < prefetchCooldownUntilRef.current;
+
+      const runWorker = async () => {
         // Gentle pace delay on Gemini Free Tier so background prefetch never triggers burst 429
         if (currentSettings.ttsMode === 'gemini') {
           await new Promise((r) => setTimeout(r, GEMINI_PREFETCH_PACE_MS));
         }
 
-        for (let i = 0; i < targets.length; i++) {
-          const target = targets[i];
-          const slot: 1 | 2 = i === 0 ? 1 : 2;
-
-          if (
-            prefetchEpochRef.current !== epoch ||
-            playbackSessionRef.current !== sessionId ||
-            bookRef.current.id !== currentBook.id ||
-            Date.now() < prefetchCooldownUntilRef.current
-          ) {
-            return;
-          }
+        while (cursor < targets.length) {
+          if (isStale()) return;
+          const idx = cursor;
+          cursor += 1;
+          const target = targets[idx];
+          const slot: 1 | 2 = target.priority;
 
           if (memoryBlobCacheRef.current.has(target.cacheKey)) continue;
 
@@ -589,28 +618,14 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           );
           if (!hasActiveFlight) {
             const dbHit = await getCachedAudio(target.cacheKey);
-            if (
-              prefetchEpochRef.current !== epoch ||
-              playbackSessionRef.current !== sessionId ||
-              bookRef.current.id !== currentBook.id
-            ) {
-              return;
-            }
+            if (isStale()) return;
             if (dbHit) {
               putMemoryCache(target.cacheKey, dbHit);
               continue;
             }
           }
 
-          releaseInFlightRole('prefetch', target.cacheKey);
-
-          if (
-            prefetchEpochRef.current !== epoch ||
-            playbackSessionRef.current !== sessionId ||
-            bookRef.current.id !== currentBook.id
-          ) {
-            return;
-          }
+          if (isStale()) return;
 
           const t0 = performance.now();
           try {
@@ -618,15 +633,21 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
             recordPrefetchDone(slot, performance.now() - t0);
           } catch (err) {
             if (isAbortError(err) || prefetchEpochRef.current !== epoch) return;
+            console.warn('[清韵音频] 预加载失败（不影响当前播放）:', err);
             if (err instanceof RateLimitError) {
               prefetchCooldownUntilRef.current = Date.now() + RATE_LIMIT_PREFETCH_COOLDOWN_MS;
             }
             return;
           }
         }
-      })();
+      };
+
+      const workerCount = Math.min(concurrency, targets.length);
+      for (let w = 0; w < workerCount; w += 1) {
+        void runWorker();
+      }
     },
-    [cancelPrefetch, fetchParagraphAudioBlob, putMemoryCache, releaseInFlightRole],
+    [cancelPrefetch, fetchParagraphAudioBlob, putMemoryCache],
   );
 
   const playParagraphRef = useRef<
@@ -666,7 +687,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           void playParagraphRef.current(paragraphIndex + 1, targetBook, effectiveScriptMode, true);
         } else {
           cancelPrefetch();
-          setStatus('idle');
+          setStatus('completed');
         }
         return;
       }
@@ -705,7 +726,9 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         cancelPrefetch();
       }
 
-      if (!isL1Warm || statusRef.current !== 'playing') {
+      if (!isL1Warm) {
+        setStatus(userInitiatedStartAt === null ? 'buffering' : 'loading');
+      } else if (statusRef.current !== 'playing') {
         setStatus('loading');
       }
 
@@ -750,16 +773,17 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
             activeChunkStateRef.current = null;
             lastEndedAtRef.current = null;
             cancelPrefetch();
-            setStatus('idle');
+            setStatus('completed');
           }
         };
 
-        audio.onerror = () => {
+        audio.onerror = (ev) => {
           if (playbackSessionRef.current !== sessionId) return;
+          console.error('[清韵音频] HTMLAudioElement 播放异常:', ev);
           lastEndedAtRef.current = null;
           cancelPrefetch();
           setError('音频播放异常，请点击重试。');
-          setStatus('idle');
+          setStatus('error');
         };
 
         await audio.play();
@@ -812,7 +836,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
         if (err instanceof RateLimitError) {
           prefetchCooldownUntilRef.current = Date.now() + RATE_LIMIT_PREFETCH_COOLDOWN_MS;
           if (retryAttempt < MAX_AUTO_429_RETRIES) {
-            setStatus('loading');
+            setStatus('buffering');
             const shouldContinue = await waitForRateLimitCooldown(
               err.retryAfterMs,
               sessionId,
@@ -833,6 +857,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
           }
         }
 
+        console.error('[清韵音频] 合成或播放失败:', err);
         clearRetryCountdown();
         lastEndedAtRef.current = null;
         cancelPrefetch();
@@ -846,7 +871,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
               ? err.message
               : '语音合成失败，请检查网络或配置后重试。',
         );
-        setStatus('idle');
+        setStatus('error');
       }
     },
     [
@@ -877,6 +902,16 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       const currentSettings = settingsRef.current;
       const effectiveScriptMode =
         overrideScriptMode !== undefined ? overrideScriptMode : currentSettings.scriptMode;
+
+      // Prevent duplicate concurrent requests when user taps play repeatedly on the same loading paragraph
+      if (
+        !isAutoAdvance &&
+        !overrideBook &&
+        (statusRef.current === 'loading' || statusRef.current === 'buffering') &&
+        activeParagraphRef.current === index
+      ) {
+        return;
+      }
 
       if (overrideBook) {
         bookRef.current = overrideBook;
@@ -1180,7 +1215,7 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
       return;
     }
 
-    if (currentStatus === 'loading') {
+    if (currentStatus === 'loading' || currentStatus === 'buffering') {
       stopAllPlayback();
       return;
     }
@@ -1214,7 +1249,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
   const prevParagraph = useCallback(() => {
     const target = Math.max(0, activeParagraphRef.current - 1);
     const currentStatus = statusRef.current;
-    if (currentStatus === 'playing' || currentStatus === 'loading') {
+    if (
+      currentStatus === 'playing' ||
+      currentStatus === 'loading' ||
+      currentStatus === 'buffering'
+    ) {
       unlockAudioForIOS();
       void playParagraph(target);
     } else {
@@ -1226,7 +1265,11 @@ export function useAudioReader({book, settings, onParagraphChange}: UseAudioRead
     const maxIdx = Math.max(0, bookRef.current.paragraphs.length - 1);
     const target = Math.min(maxIdx, activeParagraphRef.current + 1);
     const currentStatus = statusRef.current;
-    if (currentStatus === 'playing' || currentStatus === 'loading') {
+    if (
+      currentStatus === 'playing' ||
+      currentStatus === 'loading' ||
+      currentStatus === 'buffering'
+    ) {
       unlockAudioForIOS();
       void playParagraph(target);
     } else {

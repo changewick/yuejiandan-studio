@@ -8,6 +8,7 @@ import type {
   GeminiDirectConfig,
   GeminiTtsModel,
 } from '../types/reader';
+import {buildValidatedAudioBlob} from './audioFormat';
 import {
   recordApi429,
   recordBase64Decode,
@@ -76,89 +77,13 @@ function base64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
-function isWavHeader(bytes: Uint8Array): boolean {
-  return (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x41 &&
-    bytes[10] === 0x56 &&
-    bytes[11] === 0x45
-  );
-}
-
-function parseSampleRateFromMimeType(mimeType?: string): number {
-  if (!mimeType) return 24000;
-  const match = mimeType.match(/rate=(\d+)/i);
-  if (!match) return 24000;
-  const rate = Number(match[1]);
-  return Number.isFinite(rate) && rate >= 8000 && rate <= 96000 ? rate : 24000;
-}
-
-function pcm16ToWavBlob(
-  pcmBytes: Uint8Array,
-  sampleRate = 24000,
-  numChannels = 1,
-  bitsPerSample = 16,
-): Blob {
-  const dataSize = pcmBytes.byteLength;
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-
-  const writeString = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i += 1) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
-  const blockAlign = (numChannels * bitsPerSample) / 8;
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, byteRate, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitsPerSample, true);
-  writeString(36, 'data');
-  view.setUint32(40, dataSize, true);
-
-  new Uint8Array(buffer, 44).set(pcmBytes);
-  return new Blob([buffer], {type: 'audio/wav'});
-}
-
 export function base64AudioToWavBlob(base64Data: string, mimeType?: string): Blob {
   const startedAt = performance.now();
   const bytes = base64ToUint8Array(base64Data);
   if (bytes.byteLength === 0) {
     throw new Error('Gemini 返回了空音频数据，请重试');
   }
-
-  const blobPart = bytes as unknown as BlobPart;
-  let blob: Blob;
-
-  if (isWavHeader(bytes)) {
-    blob = new Blob([blobPart], {type: 'audio/wav'});
-  } else {
-    const lowerMime = (mimeType ?? '').toLowerCase();
-    if (lowerMime.includes('mpeg') || lowerMime.includes('mp3')) {
-      blob = new Blob([blobPart], {type: 'audio/mpeg'});
-    } else if (lowerMime.includes('ogg')) {
-      blob = new Blob([blobPart], {type: 'audio/ogg'});
-    } else {
-      const sampleRate = parseSampleRateFromMimeType(mimeType);
-      blob = pcm16ToWavBlob(bytes, sampleRate, 1, 16);
-    }
-  }
-
+  const blob = buildValidatedAudioBlob(bytes, mimeType);
   recordBase64Decode(performance.now() - startedAt);
   return blob;
 }
